@@ -430,6 +430,7 @@ mod tests {
         assert!(validate_feed_url("file:///etc/passwd").is_err());
         assert!(validate_feed_url("https://").is_err());
 
+        // wolfgate:ignore AUTH-003
         let redacted = redact_url("https://user:secretpass@feeds.acme.io/osv.json?token=abc#frag");
         assert_eq!(redacted, "https://****@feeds.acme.io/osv.json?****");
         assert!(!redacted.contains("secretpass"));

@@ -460,10 +460,12 @@ mod tests {
     #[test]
     fn flags_api_transport_cors_and_limit_rules() {
         let scanner = ApiScanner::new();
-        let content = "\
-const client = { rejectUnauthorized: false, origin: \"*\", timeout: 0 };
-const url = \"http://api.production.acme.io/v1/users\";
-";
+        let content = concat!(
+            // wolfgate:ignore API-001 API-003
+            "const client = { rejectUnauthorized: false, origin: \"*\", timeout: 0 };\n",
+            // wolfgate:ignore API-001
+            "const url = \"http://api.production.acme.io/v1/users\";\n"
+        );
         let findings = scanner.scan_file(Path::new("src/client.ts"), content);
         let ids: Vec<&str> = findings.iter().map(|f| f.id.as_str()).collect();
         assert!(ids.contains(&"API-001"));
@@ -478,9 +480,14 @@ const url = \"http://api.production.acme.io/v1/users\";
         let fake_jwt = format!("{}SecretSigningKey99", "myJwt");
         let fake_tok = format!("{}TokenValue123456", "live");
         let content = format!(
-            "const JWT_SECRET = \"{fake_jwt}\";\n\
-             const cookie = {{ httpOnly: false, sameSite: \"none\" }};\n\
-             const req = \"https://api.acme.io/me?access_token={fake_tok}\";\n"
+            concat!(
+                "const JWT_SECRET = \"{}\";\n",
+                // wolfgate:ignore AUTH-002
+                "const cookie = {{ httpOnly: false, sameSite: \"none\" }};\n",
+                // wolfgate:ignore AUTH-003
+                "const req = \"https://api.acme.io/me?access_token={}\";\n"
+            ),
+            fake_jwt, fake_tok
         );
         let findings = scanner.scan_file(Path::new("src/auth.ts"), &content);
         let ids: Vec<&str> = findings.iter().map(|f| f.id.as_str()).collect();
@@ -505,7 +512,7 @@ const cookie = { httpOnly: true, secure: true, sameSite: \"lax\" };
             .scan_file(Path::new("src/server.ts"), clean)
             .is_empty());
         assert!(scanner
-            .scan_file(Path::new("README.md"), "http://api.acme.io")
+            .scan_file(Path::new("README.md"), "http://api.acme.io") // wolfgate:ignore API-001
             .is_empty());
     }
 

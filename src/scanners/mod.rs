@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 /// Maximum file size scanned as text (2 MiB) to avoid reading large blobs.
 const MAX_SCAN_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
+const IGNORE_DIRECTIVE: &str = "wolfgate:ignore";
+
 /// Common interface implemented by file-based static scanners.
 pub trait Scanner: Send + Sync {
     /// Short human-readable scanner name.
@@ -110,7 +112,7 @@ pub fn run_scanners_with_excludes(
             for scanner in scanners {
                 file_findings.extend(scanner.scan_file(display_path, &content));
             }
-            file_findings
+            filter_ignored_findings(&content, file_findings)
         })
         .collect();
 
@@ -122,4 +124,343 @@ pub fn run_scanners_with_excludes(
             .then_with(|| a.id.cmp(&b.id))
     });
     findings
+}
+
+/// Drops findings suppressed by a commented `wolfgate:ignore <RULE-ID>` directive.
+///
+/// A directive on the finding's line may be a trailing comment. A directive on the
+/// preceding line only counts when that line contains comments and whitespace, no code.
+/// Multiple rule IDs may follow the directive separated by spaces or commas.
+fn filter_ignored_findings(content: &str, findings: Vec<Finding>) -> Vec<Finding> {
+    if findings.is_empty() || !content.contains(IGNORE_DIRECTIVE) {
+        return findings;
+    }
+
+    let lines: Vec<&str> = content.lines().collect();
+    let commented = commented_directives_by_line(&lines);
+    findings
+        .into_iter()
+        .filter(|finding| {
+            let Some(line_idx) = finding
+                .location
+                .line
+                .and_then(|line_no| line_no.checked_sub(1))
+            else {
+                return true;
+            };
+            let same_line = commented
+                .get(line_idx)
+                .is_some_and(|line| line_contains_rule(line, &finding.id));
+            let prev_line = line_idx
+                .checked_sub(1)
+                .and_then(|prev| commented.get(prev))
+                .is_some_and(|line| line.comment_only && line_contains_rule(line, &finding.id));
+            !same_line && !prev_line
+        })
+        .collect()
+}
+
+struct CommentedLine<'a> {
+    rule_ids: Vec<&'a str>,
+    comment_only: bool,
+}
+
+fn line_contains_rule(line: &CommentedLine<'_>, rule_id: &str) -> bool {
+    line.rule_ids
+        .iter()
+        .any(|id| id.eq_ignore_ascii_case(rule_id))
+}
+
+#[derive(Default)]
+struct CommentState {
+    block_close: Option<&'static str>,
+}
+
+fn commented_directives_by_line<'a>(lines: &[&'a str]) -> Vec<CommentedLine<'a>> {
+    let mut state = CommentState::default();
+    lines
+        .iter()
+        .map(|line| {
+            let mut rule_ids = Vec::new();
+            let line_has_code = scan_line_comment_ids(line, &mut state, &mut rule_ids);
+            CommentedLine {
+                rule_ids,
+                comment_only: !line_has_code,
+            }
+        })
+        .collect()
+}
+
+/// Collects directive rule IDs from comments on `line` and returns whether any code
+/// (non-whitespace outside comments) appeared on the line.
+fn scan_line_comment_ids<'a>(
+    line: &'a str,
+    state: &mut CommentState,
+    rule_ids: &mut Vec<&'a str>,
+) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut line_has_code = false;
+    while i < bytes.len() {
+        let rest = &line[i..];
+        if let Some(close) = state.block_close {
+            if let Some(offset) = rest.find(close) {
+                collect_comment_rule_ids(&rest[..offset], rule_ids);
+                state.block_close = None;
+                i += offset + close.len();
+            } else {
+                collect_comment_rule_ids(rest, rule_ids);
+                break;
+            }
+            continue;
+        }
+        if rest.starts_with("/*") {
+            state.block_close = Some("*/");
+            i += 2;
+        } else if rest.starts_with("<!--") {
+            state.block_close = Some("-->");
+            i += 4;
+        } else if rest.starts_with("//") && !line[..i].ends_with(':') {
+            collect_comment_rule_ids(&rest[2..], rule_ids);
+            break;
+        } else if starts_hash_or_dash_comment(line, rest, i) {
+            collect_comment_rule_ids(rest, rule_ids);
+            break;
+        } else if matches!(bytes[i], b'"' | b'\'' | b'`') {
+            line_has_code = true;
+            let quote = bytes[i];
+            match quoted_len(&rest[1..], quote) {
+                Some(consumed) => i += 1 + consumed,
+                None => i += 1,
+            }
+        } else {
+            let Some(ch) = rest.chars().next() else {
+                break;
+            };
+            if !ch.is_whitespace() {
+                line_has_code = true;
+            }
+            i += ch.len_utf8();
+        }
+    }
+    line_has_code
+}
+
+fn starts_hash_or_dash_comment(line: &str, rest: &str, i: usize) -> bool {
+    let is_hash = rest.starts_with('#') && !rest.starts_with("#[");
+    let is_dashes = rest.starts_with("--")
+        && (i == 0
+            || line[..i]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace));
+    is_hash || is_dashes
+}
+
+/// Returns bytes consumed through the closing quote. Unmatched double quotes and backticks
+/// consume the rest of the line. An unmatched single quote returns `None` because it may be
+/// a Rust lifetime rather than a string.
+fn quoted_len(rest: &str, quote: u8) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == quote {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    (quote != b'\'').then_some(bytes.len())
+}
+
+fn collect_comment_rule_ids<'a>(text: &'a str, rule_ids: &mut Vec<&'a str>) {
+    let mut search_from = 0;
+    while let Some(offset) = text[search_from..].find(IGNORE_DIRECTIVE) {
+        let directive_idx = search_from + offset;
+        let rest = &text[directive_idx + IGNORE_DIRECTIVE.len()..];
+        rule_ids.extend(directive_rule_ids(rest));
+        search_from = directive_idx + IGNORE_DIRECTIVE.len();
+    }
+}
+
+fn directive_rule_ids(rest: &str) -> impl Iterator<Item = &str> {
+    rest.split(|c: char| c.is_whitespace() || c == ',')
+        .filter_map(clean_rule_token)
+}
+
+fn clean_rule_token(token: &str) -> Option<&str> {
+    let token = token.trim_matches(['[', ']']);
+    let token = token.strip_suffix("*/").unwrap_or(token);
+    let token = token.strip_suffix("-->").unwrap_or(token);
+    let token = token.trim_end_matches(']').trim();
+    (token.contains('-')
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+    .then_some(token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Location, Severity};
+
+    fn test_finding(id: &str, line: usize) -> Finding {
+        Finding {
+            id: id.to_string(),
+            fingerprint: String::new(),
+            category: "test".to_string(),
+            severity: Severity::High,
+            title: String::new(),
+            description: String::new(),
+            remediation: String::new(),
+            evidence: String::new(),
+            location: Location {
+                file: "src/sample.rs".to_string(),
+                line: Some(line),
+                column: None,
+            },
+        }
+    }
+
+    #[test]
+    fn filters_commented_ignore_directives_on_same_and_preceding_line() {
+        let content = "\
+const key = \"value\"; // wolfgate:ignore SEC-002 DB-004
+// wolfgate:ignore AUTH-002
+const cookie = \"value\";
+/* wolfgate:ignore DB-004 */
+const q = \"value\";
+const uncommented = \"wolfgate:ignore API-001\";
+# wolfgate:ignore DOC-003
+FROM alpine:latest
+const bare = \"value\"; // wolfgate:ignore
+";
+        let findings = vec![
+            test_finding("SEC-002", 1),
+            test_finding("DB-004", 1),
+            test_finding("SEC-001", 1),
+            test_finding("AUTH-002", 3),
+            test_finding("SEC-002", 3),
+            test_finding("AUTH-002", 4),
+            test_finding("DB-004", 5),
+            test_finding("API-001", 6),
+            test_finding("DOC-003", 8),
+            test_finding("DOC-002", 8),
+            test_finding("API-001", 9),
+        ];
+
+        let kept: Vec<(String, Option<usize>)> = filter_ignored_findings(content, findings)
+            .into_iter()
+            .map(|f| (f.id, f.location.line))
+            .collect();
+
+        assert_eq!(
+            kept,
+            vec![
+                ("SEC-001".to_string(), Some(1)),
+                ("SEC-002".to_string(), Some(3)),
+                ("AUTH-002".to_string(), Some(4)),
+                ("API-001".to_string(), Some(6)),
+                ("DOC-002".to_string(), Some(8)),
+                ("API-001".to_string(), Some(9)),
+            ]
+        );
+    }
+
+    #[test]
+    fn honors_directives_only_inside_actual_comments() {
+        let content = "\
+const url = \"https://api.acme.io/me?wolfgate:ignore AUTH-003\";
+const hash = \"color: # wolfgate:ignore API-001\";
+const dashes = \"a -- wolfgate:ignore DB-004\";
+const escaped = \"a \\\" // wolfgate:ignore GHA-001\";
+/* closed */ wolfgate:ignore API-002
+/* wolfgate:ignore SEC-001 */ const x = 1; // API-003
+/*
+ * wolfgate:ignore DB-003 */
+const y = 2; // wolfgate:ignore SEC-002
+";
+        let findings = vec![
+            test_finding("AUTH-003", 1),
+            test_finding("API-001", 2),
+            test_finding("DB-004", 3),
+            test_finding("GHA-001", 4),
+            test_finding("API-002", 5),
+            test_finding("API-002", 6),
+            test_finding("SEC-001", 6),
+            test_finding("API-003", 6),
+            test_finding("DB-003", 9),
+            test_finding("SEC-002", 9),
+        ];
+
+        let kept: Vec<(String, Option<usize>)> = filter_ignored_findings(content, findings)
+            .into_iter()
+            .map(|f| (f.id, f.location.line))
+            .collect();
+
+        assert_eq!(
+            kept,
+            vec![
+                ("AUTH-003".to_string(), Some(1)),
+                ("API-001".to_string(), Some(2)),
+                ("DB-004".to_string(), Some(3)),
+                ("GHA-001".to_string(), Some(4)),
+                ("API-002".to_string(), Some(5)),
+                ("API-002".to_string(), Some(6)),
+                ("API-003".to_string(), Some(6)),
+            ]
+        );
+    }
+
+    #[test]
+    fn trailing_comment_directive_does_not_ignore_next_line() {
+        let content = "\
+foo(); // wolfgate:ignore SEC-001
+const key = \"value\";
+";
+        let findings = vec![test_finding("SEC-001", 1), test_finding("SEC-001", 2)];
+
+        let kept: Vec<(String, Option<usize>)> = filter_ignored_findings(content, findings)
+            .into_iter()
+            .map(|f| (f.id, f.location.line))
+            .collect();
+
+        assert_eq!(kept, vec![("SEC-001".to_string(), Some(2))]);
+    }
+
+    #[test]
+    fn run_scanners_with_excludes_applies_inline_directives() {
+        use crate::scanners::secrets::SecretScanner;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wolfgate_ignore_e2e_{nanos}"));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let fake_aws = format!("{}IOSFODNN7EXAMPLE", "AKIA");
+        fs::write(
+            dir.join("ignored.rs"),
+            format!("let aws_key = \"{fake_aws}\"; // wolfgate:ignore SEC-001\n"),
+        )
+        .expect("write ignored fixture");
+        fs::write(
+            dir.join("flagged.rs"),
+            format!("let aws_key = \"{fake_aws}\";\n"),
+        )
+        .expect("write flagged fixture");
+
+        let scanners: Vec<Box<dyn Scanner>> = vec![Box::new(SecretScanner::new())];
+        let findings = run_scanners_with_excludes(&dir, &scanners, &[]);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].id, "SEC-001");
+        assert_eq!(findings[0].location.file, "flagged.rs");
+    }
 }

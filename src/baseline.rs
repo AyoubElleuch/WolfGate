@@ -98,8 +98,9 @@ mod tests {
 
     #[test]
     fn save_load_and_filter_keeps_only_new_fingerprints() {
-        let f1 = make_finding("API-001", "src/a.ts", "http://a.acme.io");
+        let f1 = make_finding("API-001", "src/a.ts", "http://a.acme.io"); // wolfgate:ignore API-001
         let f2 = make_finding("API-002", "src/b.ts", "origin: \"*\"");
+        // wolfgate:ignore DB-001
         let f3 = make_finding("DB-001", "src/c.ts", "postgres://u:****@db.acme.io/app");
 
         let baseline = Baseline::from_findings(&[f2.clone(), f1.clone(), f1.clone()]);

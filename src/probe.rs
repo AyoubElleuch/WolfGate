@@ -299,6 +299,7 @@ fn check_cookies(
         let has_httponly = attrs.contains(&"httponly");
         let has_secure = attrs.contains(&"secure");
         let has_samesite = attrs.iter().any(|p| p.starts_with("samesite="));
+        // wolfgate:ignore AUTH-002
         let samesite_none = attrs.iter().any(|p| p.replace(' ', "") == "samesite=none");
 
         let mut issues = Vec::new();
@@ -311,7 +312,7 @@ fn check_cookies(
         if !has_samesite {
             issues.push("SameSite");
         } else if samesite_none && !has_secure {
-            issues.push("SameSite=None without Secure");
+            issues.push("SameSite=None without Secure"); // wolfgate:ignore AUTH-002
         }
 
         if !issues.is_empty() {
@@ -421,15 +422,17 @@ mod tests {
         let upgrade_raw = "HTTP/1.1 301 Moved Permanently\r\nLocation: https://staging.acme.io/app\r\n\r\n\
                            HTTP/2 401\r\nStrict-Transport-Security: max-age=31536000\r\nContent-Security-Policy: default-src 'self'\r\nX-Content-Type-Options: nosniff\r\n\r\n";
         let upgraded =
-            parse_http_headers("http://staging.acme.io", upgrade_raw).expect("parse upgrade");
+            parse_http_headers("http://staging.acme.io", upgrade_raw).expect("parse upgrade"); // wolfgate:ignore API-001
         assert_eq!(upgraded.effective_url, "https://staging.acme.io/app");
         assert_eq!(upgraded.status_code, 401);
         assert!(analyze_response(&upgraded, true).is_empty());
 
+        // wolfgate:ignore API-001
         let downgrade_raw = "HTTP/1.1 302 Found\r\nLocation: http://staging.acme.io/login\r\n\r\n\
                              HTTP/1.1 200 OK\r\nContent-Security-Policy: default-src 'self'\r\nX-Content-Type-Options: nosniff\r\n\r\n";
         let downgraded =
             parse_http_headers("https://staging.acme.io", downgrade_raw).expect("parse downgrade");
+        // wolfgate:ignore API-001
         assert_eq!(downgraded.effective_url, "http://staging.acme.io/login");
         let findings = analyze_response(&downgraded, false);
         assert!(findings.iter().any(|f| f.id == "API-001"));
@@ -459,17 +462,21 @@ mod tests {
 
     #[test]
     fn reports_samesite_none_without_secure_accurately() {
-        let raw = "HTTP/1.1 200 OK\r\n\
-                   Strict-Transport-Security: max-age=31536000\r\n\
-                   Content-Security-Policy: default-src 'self'\r\n\
-                   X-Content-Type-Options: nosniff\r\n\
-                   Set-Cookie: sid=SecretToken123; HttpOnly; SameSite=None\r\n\r\n";
+        let raw = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Strict-Transport-Security: max-age=31536000\r\n",
+            "Content-Security-Policy: default-src 'self'\r\n",
+            "X-Content-Type-Options: nosniff\r\n",
+            // wolfgate:ignore AUTH-002
+            "Set-Cookie: sid=SecretToken123; HttpOnly; SameSite=None\r\n\r\n"
+        );
         let resp = parse_http_headers("https://staging.acme.io/api", raw).expect("parse headers");
         let findings = analyze_response(&resp, false);
         let cookie = findings
             .iter()
             .find(|f| f.id == "AUTH-002")
             .expect("cookie finding");
+        // wolfgate:ignore AUTH-002
         assert!(cookie.description.contains("SameSite=None without Secure"));
         assert!(!cookie.description.contains("SameSite."));
         assert!(!cookie.evidence.contains("SecretToken123"));

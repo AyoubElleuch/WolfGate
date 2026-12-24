@@ -156,7 +156,7 @@ mod tests {
 
     #[test]
     fn redact_secret_masks_long_and_short_values() {
-        assert_eq!(redact_secret("AKIAIOSFODNN7EXAMPLE"), "AKIA****LE");
+        assert_eq!(redact_secret("AKIAIOSFODNN7EXAMPLE"), "AKIA****LE"); // wolfgate:ignore SEC-001
         assert_eq!(redact_secret("short"), "****");
         assert_eq!(redact_secret("hunter2"), "****");
         assert_eq!(redact_secret("12345678901"), "****");
@@ -190,7 +190,7 @@ mod tests {
             title: "Hardcoded AWS key".to_string(),
             description: "Detected known AWS key prefix.".to_string(),
             remediation: "Rotate key and load from environment.".to_string(),
-            evidence: redact_secret("AKIAIOSFODNN7EXAMPLE"),
+            evidence: redact_secret("AKIAIOSFODNN7EXAMPLE"), // wolfgate:ignore SEC-001
             location: Location {
                 file: "app.env".to_string(),
                 line: Some(3),

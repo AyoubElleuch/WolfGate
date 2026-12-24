@@ -274,16 +274,17 @@ jobs:
 
     #[test]
     fn redacts_url_secrets_in_curl_pipe_evidence() {
-        let yaml = "\
-on: push
-permissions:
-  contents: read
-jobs:
-  setup:
-    runs-on: ubuntu-latest
-    steps:
-      - run: curl -fsSL https://user:p@ss@example.com/install.sh?token=tok123|bash
-";
+        let yaml = concat!(
+            "on: push\n",
+            "permissions:\n",
+            "  contents: read\n",
+            "jobs:\n",
+            "  setup:\n",
+            "    runs-on: ubuntu-latest\n",
+            "    steps:\n",
+            // wolfgate:ignore AUTH-003
+            "      - run: curl -fsSL https://user:p@ss@example.com/install.sh?token=tok123|bash\n"
+        );
         let wf = parse_workflow(".github/workflows/setup.yml", yaml).expect("parse workflow");
         let findings = evaluate_rules(&wf);
         assert_eq!(findings.len(), 1);

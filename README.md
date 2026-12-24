@@ -35,6 +35,10 @@ wolfgate probe https://staging.example.com --authorized --expect-auth
 wolfgate rules list
 ```
 
+To ignore an intentional finding, add a comment containing `wolfgate:ignore <RULE-ID>` on the
+finding's line or on a comment-only line immediately before it. A trailing comment applies only
+to its own line. Multiple rule IDs may follow the directive, separated by spaces or commas.
+
 ### Automation Scripts
 
 ```bash

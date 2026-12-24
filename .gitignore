@@ -1,0 +1,21 @@
+# Rust build output
+/target/
+
+# Local secrets and baselines
+.env
+.env.local
+.wolfgate-baseline.json
+
+# Local planning and AI instruction files (never commit)
+01_WOLFGATE_PLAN_AND_SPEC.md
+02_WOLFGATE_BACKLOG_AND_RULES.md
+AI_README.md
+CLAUDE.md
+AGENTS.md
+
+# OS and editor junk
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/

@@ -95,11 +95,13 @@ fn write_finding(out: &mut String, finding: &Finding, use_color: bool) {
             finding.id.bold(),
             finding.title.bold()
         );
+        let _ = writeln!(out, "  {} {}", "Why:".dimmed(), finding.description);
         let _ = writeln!(out, "  {} {loc}", "Location:".dimmed());
         let _ = writeln!(out, "  {} {}", "Evidence:".dimmed(), finding.evidence);
         let _ = writeln!(out, "  {} {}\n", "Fix:".dimmed(), finding.remediation);
     } else {
         let _ = writeln!(out, "{badge} {} {}", finding.id, finding.title);
+        let _ = writeln!(out, "  Why: {}", finding.description);
         let _ = writeln!(out, "  Location: {loc}");
         let _ = writeln!(out, "  Evidence: {}", finding.evidence);
         let _ = writeln!(out, "  Fix: {}\n", finding.remediation);
@@ -115,7 +117,7 @@ fn format_severity(severity: Severity, use_color: bool) -> String {
         Severity::Critical => format!("{}", label.bright_red().bold()),
         Severity::High => format!("{}", label.red().bold()),
         Severity::Medium => format!("{}", label.yellow().bold()),
-        Severity::Low => format!("{}", label.cyan()),
+        Severity::Low => format!("{}", label.bright_green()),
         Severity::Info => format!("{}", label.dimmed()),
     }
 }
@@ -151,6 +153,7 @@ mod tests {
         let rendered = format_report(&sample_report(), false);
         assert!(!rendered.contains('\x1b'));
         assert!(rendered.contains("[CRITICAL] SEC-001 Hardcoded AWS Access Key ID"));
+        assert!(rendered.contains("Why: Detected AWS key prefix."));
         assert!(rendered.contains("src/app.rs:12:5"));
         assert!(rendered.contains("Summary: 1 total"));
     }

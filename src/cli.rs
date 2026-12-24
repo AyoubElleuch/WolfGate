@@ -4,6 +4,7 @@ use crate::config::{starter_config, Config, CONFIG_FILE_NAME};
 use crate::model::{ScanReport, Severity};
 use crate::output;
 use crate::scanners::api::ApiScanner;
+use crate::scanners::cicd::CicdScanner;
 use crate::scanners::db::DbScanner;
 use crate::scanners::deps::DepScanner;
 use crate::scanners::docker::DockerScanner;
@@ -23,6 +24,16 @@ pub const EXIT_FINDINGS: u8 = 1;
 pub const EXIT_ERROR: u8 = 2;
 
 const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
+    ("GHA-001", "critical", "pull_request_target attack path"),
+    (
+        "GHA-002",
+        "critical",
+        "Untrusted context in shell run block",
+    ),
+    ("GHA-003", "high", "Unpinned GitHub Action"),
+    ("GHA-004", "high", "Missing or write-all workflow perms"),
+    ("GHA-005", "medium", "Unverified curl/wget piped to shell"),
+    ("GHA-006", "high", "Secret interpolated inline in run:"),
     ("SEC-001", "critical", "Known API key/token prefix"),
     ("SEC-002", "high", "High-entropy secret assignment"),
     ("SEC-003", "high", "Committed private key header"),
@@ -205,6 +216,7 @@ fn build_scanners(config: &Config) -> Vec<Box<dyn Scanner>> {
         Box::new(DockerScanner::new()),
         Box::new(ApiScanner::new()),
         Box::new(DbScanner::new()),
+        Box::new(CicdScanner::new()),
         Box::new(dep_scanner),
     ]
 }
@@ -213,13 +225,7 @@ fn build_scanners(config: &Config) -> Vec<Box<dyn Scanner>> {
 pub fn run(cli: Cli) -> u8 {
     match cli.command {
         Command::Scan(args) => run_scan(args),
-        Command::Ci(args) => {
-            if !ensure_path_exists(&args.path) {
-                return EXIT_ERROR;
-            }
-            eprintln!("wolfgate: CI/CD workflow analysis is planned for Phase 2.");
-            EXIT_CLEAN
-        }
+        Command::Ci(args) => run_ci(args),
         Command::Db {
             command: DbCommand::Update { .. },
         } => {
@@ -282,6 +288,28 @@ fn run_scan(args: ScanArgs) -> u8 {
     }
 
     exit_code_for_report(&report, args.fail_on.into())
+}
+
+fn run_ci(args: CiArgs) -> u8 {
+    if !ensure_path_exists(&args.path) {
+        return EXIT_ERROR;
+    }
+
+    let config = Config::load(&args.path);
+    let scanners: Vec<Box<dyn Scanner>> = vec![Box::new(CicdScanner::new())];
+    let findings = run_scanners_with_excludes(&args.path, &scanners, &config.exclude);
+    let report = ScanReport::new(args.path.display().to_string(), findings);
+
+    let use_color = output::terminal::stdout_supports_color();
+    match output::render_report(&report, OutputFormat::Terminal, use_color) {
+        Ok(rendered) => print!("{rendered}"),
+        Err(err) => {
+            eprintln!("wolfgate error: {err}");
+            return EXIT_ERROR;
+        }
+    }
+
+    exit_code_for_report(&report, Severity::High)
 }
 
 fn run_init(dir: &Path) -> u8 {

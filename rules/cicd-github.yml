@@ -1,0 +1,35 @@
+- id: GHA-003
+  category: cicd
+  severity: high
+  title: Unpinned GitHub Action
+  description: Referencing a mutable tag or branch allows supply-chain hijacking.
+  remediation: Pin the action to a full 40-character commit SHA.
+  target: github_actions
+  check: action_not_pinned_sha
+
+- id: GHA-004
+  category: cicd
+  severity: high
+  title: Missing or overly broad workflow permissions
+  description: Omitting top-level permissions or using write-all grants unnecessary token privileges.
+  remediation: "Set top-level `permissions: read-all` or `contents: read` and grant write only per job."
+  target: github_actions
+  check: broad_or_missing_permissions
+
+- id: GHA-005
+  category: cicd
+  severity: medium
+  title: Unverified curl or wget piped to shell
+  description: Piping remote scripts directly into sh or bash executes unverified code.
+  remediation: Download the script, verify its SHA-256 checksum, then execute it.
+  target: github_actions
+  check: curl_pipe_shell
+
+- id: GHA-006
+  category: cicd
+  severity: high
+  title: Secret interpolated inline in shell run block
+  description: "Interpolating `${{ secrets.* }}` inside `run:` risks command injection and log exposure."
+  remediation: "Pass secrets via step `env:` and reference them as `\"$VAR\"` without echoing."
+  target: github_actions
+  check: inline_secret_in_run

@@ -138,7 +138,8 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - run: echo ${{ format('PR: {0}', github.event.pull_request.body) }}
+      - run: |
+          echo ${{ format('PR: {0}', github.event.pull_request.body) }}
 ";
         let wf = parse_workflow(".github/workflows/pr.yml", yaml).expect("parse workflow");
         let findings = analyze_taint(&wf);

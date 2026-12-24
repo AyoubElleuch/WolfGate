@@ -1,0 +1,65 @@
+use std::path::Path;
+use std::process::Command;
+use wolfgate::model::ScanReport;
+
+fn run_wolfgate_json(target: &Path) -> (i32, String, ScanReport) {
+    let bin = env!("CARGO_BIN_EXE_wolfgate");
+    let target = target.to_str().expect("utf-8 path");
+    let output = Command::new(bin)
+        .args(["scan", target, "--format", "json"])
+        .output()
+        .expect("run wolfgate binary");
+
+    let code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8(output.stdout).expect("valid utf-8 stdout");
+    let report: ScanReport = serde_json::from_str(&stdout).expect("valid json report");
+    (code, stdout, report)
+}
+
+#[test]
+fn scans_vuln_secrets_and_redacts_output() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vuln_secrets");
+    let (code, stdout, report) = run_wolfgate_json(&fixture);
+
+    assert_eq!(code, 1);
+    assert!(report.findings.iter().any(|f| f.id == "SEC-002"));
+    assert!(!stdout.contains("v99xK2mP7vQ4nR8wL3zB6cF1jH"));
+}
+
+#[test]
+fn scans_vuln_dockerfile_fixture() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vuln_dockerfile");
+    let (code, _stdout, report) = run_wolfgate_json(&fixture);
+
+    let ids: Vec<&str> = report.findings.iter().map(|f| f.id.as_str()).collect();
+    assert_eq!(code, 1);
+    assert!(ids.contains(&"DOC-001"));
+    assert!(ids.contains(&"DOC-002"));
+    assert!(ids.contains(&"DOC-004"));
+}
+
+#[test]
+fn scans_vuln_api_db_fixture_and_masks_db_password() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vuln_api_db");
+    let (code, stdout, report) = run_wolfgate_json(&fixture);
+
+    let ids: Vec<&str> = report.findings.iter().map(|f| f.id.as_str()).collect();
+    assert_eq!(code, 1);
+    assert!(ids.contains(&"API-001"));
+    assert!(ids.contains(&"API-002"));
+    assert!(ids.contains(&"AUTH-002"));
+    assert!(ids.contains(&"DB-001"));
+    assert!(ids.contains(&"DB-003"));
+    assert!(ids.contains(&"DB-004"));
+    assert!(ids.contains(&"DB-005"));
+    assert!(!stdout.contains("FakeFixturePass99"));
+}
+
+#[test]
+fn scans_clean_repo_with_zero_findings() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/clean_repo");
+    let (code, _stdout, report) = run_wolfgate_json(&fixture);
+
+    assert_eq!(code, 0);
+    assert!(report.findings.is_empty());
+}

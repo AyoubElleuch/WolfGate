@@ -1,1 +1,527 @@
 //! Offline dependency vulnerability checker against a local OSV cache.
+
+use crate::model::{compute_fingerprint, Finding, Location, Severity};
+use crate::scanners::Scanner;
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+
+/// Subset of an OSV vulnerability advisory record.
+#[derive(Debug, Clone, Deserialize)]
+pub struct OsvAdvisory {
+    pub id: String,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub database_specific: Option<OsvDatabaseSpecific>,
+    #[serde(default)]
+    pub affected: Vec<OsvAffected>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OsvDatabaseSpecific {
+    #[serde(default)]
+    pub severity: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OsvAffected {
+    pub package: OsvPackage,
+    #[serde(default)]
+    pub versions: Vec<String>,
+    #[serde(default)]
+    pub ranges: Vec<OsvRange>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OsvPackage {
+    pub ecosystem: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OsvRange {
+    #[serde(default)]
+    pub events: Vec<OsvEvent>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OsvEvent {
+    #[serde(default)]
+    pub introduced: Option<String>,
+    #[serde(default)]
+    pub fixed: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Dependency {
+    ecosystem: &'static str,
+    name: String,
+    version: String,
+    line: Option<usize>,
+}
+
+/// Scans dependency lockfiles offline against a loaded OSV advisory set.
+#[derive(Debug, Default)]
+pub struct DepScanner {
+    advisories: Vec<OsvAdvisory>,
+}
+
+impl DepScanner {
+    /// Creates a dependency scanner from an in-memory list of OSV advisories.
+    pub fn new(advisories: Vec<OsvAdvisory>) -> Self {
+        Self { advisories }
+    }
+
+    /// Loads all `.json` OSV advisory files from `cache_dir`, warning on invalid files.
+    pub fn from_cache_dir(cache_dir: &Path) -> Self {
+        if !cache_dir.is_dir() {
+            return Self::default();
+        }
+
+        let mut advisories = Vec::new();
+        let Ok(entries) = fs::read_dir(cache_dir) else {
+            return Self::default();
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_json = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+            if !is_json {
+                continue;
+            }
+
+            let Ok(raw) = fs::read_to_string(&path) else {
+                eprintln!("wolfgate warning: failed to read {}", path.display());
+                continue;
+            };
+
+            if let Ok(list) = serde_json::from_str::<Vec<OsvAdvisory>>(&raw) {
+                advisories.extend(list);
+            } else if let Ok(single) = serde_json::from_str::<OsvAdvisory>(&raw) {
+                advisories.push(single);
+            } else {
+                eprintln!(
+                    "wolfgate warning: invalid OSV JSON skipped: {}",
+                    path.display()
+                );
+            }
+        }
+
+        Self::new(advisories)
+    }
+
+    fn match_dependency(&self, file_str: &str, dep: &Dependency) -> Vec<Finding> {
+        let mut findings = Vec::new();
+
+        for adv in &self.advisories {
+            for affected in &adv.affected {
+                if !affected
+                    .package
+                    .ecosystem
+                    .eq_ignore_ascii_case(dep.ecosystem)
+                {
+                    continue;
+                }
+                if !affected.package.name.eq_ignore_ascii_case(&dep.name) {
+                    continue;
+                }
+
+                if let Some(fixed_ver) = matching_fixed_version(affected, &dep.version) {
+                    let evidence = format!("{}:{}@{}", dep.ecosystem, dep.name, dep.version);
+                    let fingerprint = compute_fingerprint(&adv.id, file_str, &evidence);
+                    let summary = adv
+                        .summary
+                        .clone()
+                        .unwrap_or_else(|| format!("Vulnerable dependency {}", dep.name));
+                    let remediation = match fixed_ver {
+                        Some(ver) => format!("Upgrade `{}` to version `{ver}` or newer.", dep.name),
+                        None => format!(
+                            "Check advisory `{}` and upgrade or replace `{}`.",
+                            adv.id, dep.name
+                        ),
+                    };
+
+                    findings.push(Finding {
+                        id: adv.id.clone(),
+                        fingerprint,
+                        category: "deps".to_string(),
+                        severity: parse_osv_severity(adv),
+                        title: format!("{} ({} {})", adv.id, dep.name, dep.version),
+                        description: summary,
+                        remediation,
+                        evidence,
+                        location: Location {
+                            file: file_str.to_string(),
+                            line: dep.line,
+                            column: None,
+                        },
+                    });
+                    break;
+                }
+            }
+        }
+
+        findings
+    }
+}
+
+impl Scanner for DepScanner {
+    fn name(&self) -> &'static str {
+        "deps"
+    }
+
+    fn scan_file(&self, path: &Path, content: &str) -> Vec<Finding> {
+        if self.advisories.is_empty() {
+            return Vec::new();
+        }
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            return Vec::new();
+        };
+
+        let deps = match file_name {
+            "Cargo.lock" => parse_cargo_lock(content),
+            "package-lock.json" => parse_package_lock(path, content),
+            "requirements.txt" => parse_requirements_txt(content),
+            _ => return Vec::new(),
+        };
+
+        let file_str = path.to_string_lossy().replace('\\', "/");
+        let mut findings = Vec::new();
+        for dep in &deps {
+            findings.extend(self.match_dependency(&file_str, dep));
+        }
+        findings
+    }
+}
+
+fn parse_cargo_lock(content: &str) -> Vec<Dependency> {
+    let mut deps = Vec::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_version: Option<String> = None;
+    let mut cur_line: Option<usize> = None;
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_num = idx + 1;
+        let line = raw_line.trim();
+        if line == "[[package]]" {
+            if let (Some(name), Some(version)) = (cur_name.take(), cur_version.take()) {
+                deps.push(Dependency {
+                    ecosystem: "crates.io",
+                    name,
+                    version,
+                    line: cur_line.take(),
+                });
+            }
+            cur_line = Some(line_num);
+        } else if let Some(val) = line.strip_prefix("name = ") {
+            cur_name = Some(val.trim().trim_matches('"').to_string());
+        } else if let Some(val) = line.strip_prefix("version = ") {
+            cur_version = Some(val.trim().trim_matches('"').to_string());
+        }
+    }
+
+    if let (Some(name), Some(version)) = (cur_name, cur_version) {
+        deps.push(Dependency {
+            ecosystem: "crates.io",
+            name,
+            version,
+            line: cur_line,
+        });
+    }
+
+    deps
+}
+
+fn parse_package_lock(path: &Path, content: &str) -> Vec<Dependency> {
+    let parsed: Value = match serde_json::from_str(content) {
+        Ok(val) => val,
+        Err(err) => {
+            eprintln!(
+                "wolfgate warning: failed to parse {}: {err}",
+                path.display()
+            );
+            return Vec::new();
+        }
+    };
+
+    let mut seen = HashSet::new();
+    let mut deps = Vec::new();
+
+    if let Some(packages) = parsed.get("packages").and_then(Value::as_object) {
+        for (pkg_path, info) in packages {
+            if pkg_path.is_empty() {
+                continue;
+            }
+            let Some(version) = info.get("version").and_then(Value::as_str) else {
+                continue;
+            };
+            let name = pkg_path.rsplit("node_modules/").next().unwrap_or(pkg_path);
+            if !name.is_empty() && seen.insert((name.to_string(), version.to_string())) {
+                deps.push(Dependency {
+                    ecosystem: "npm",
+                    name: name.to_string(),
+                    version: version.to_string(),
+                    line: None,
+                });
+            }
+        }
+    } else if let Some(dependencies) = parsed.get("dependencies").and_then(Value::as_object) {
+        for (name, info) in dependencies {
+            if let Some(version) = info.get("version").and_then(Value::as_str) {
+                if seen.insert((name.clone(), version.to_string())) {
+                    deps.push(Dependency {
+                        ecosystem: "npm",
+                        name: name.clone(),
+                        version: version.to_string(),
+                        line: None,
+                    });
+                }
+            }
+        }
+    }
+
+    deps
+}
+
+fn parse_requirements_txt(content: &str) -> Vec<Dependency> {
+    let mut deps = Vec::new();
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_num = idx + 1;
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() || line.starts_with('-') {
+            continue;
+        }
+        let spec = line.split(';').next().unwrap_or("").trim();
+        let Some((raw_name, raw_ver)) = spec.split_once("==") else {
+            continue;
+        };
+        let name = raw_name.split('[').next().unwrap_or(raw_name).trim();
+        let version = raw_ver.split_whitespace().next().unwrap_or("").trim();
+        if !name.is_empty() && !version.is_empty() {
+            deps.push(Dependency {
+                ecosystem: "PyPI",
+                name: name.to_string(),
+                version: version.to_string(),
+                line: Some(line_num),
+            });
+        }
+    }
+
+    deps
+}
+
+/// Returns `Some(optional_fixed_version)` if `version` is affected, or `None` if unaffected.
+fn matching_fixed_version(affected: &OsvAffected, version: &str) -> Option<Option<String>> {
+    if affected.versions.iter().any(|v| v == version) {
+        let fixed = first_fixed_version(affected);
+        return Some(fixed);
+    }
+
+    for range in &affected.ranges {
+        let mut introduced: Option<&str> = None;
+        for event in &range.events {
+            if let Some(intro) = event.introduced.as_deref() {
+                introduced = Some(intro);
+            }
+            if let Some(fixed) = event.fixed.as_deref() {
+                if let Some(intro) = introduced {
+                    if is_in_range(version, intro, Some(fixed)) {
+                        return Some(Some(fixed.to_string()));
+                    }
+                    introduced = None;
+                }
+            }
+        }
+        if let Some(intro) = introduced {
+            if is_in_range(version, intro, None) {
+                return Some(None);
+            }
+        }
+    }
+
+    None
+}
+
+fn first_fixed_version(affected: &OsvAffected) -> Option<String> {
+    affected
+        .ranges
+        .iter()
+        .flat_map(|r| r.events.iter())
+        .find_map(|e| e.fixed.clone())
+}
+
+fn is_in_range(version: &str, introduced: &str, fixed: Option<&str>) -> bool {
+    let ge_intro = introduced == "0" || compare_versions(version, introduced).is_ge();
+    let lt_fixed = match fixed {
+        Some(f) => compare_versions(version, f).is_lt(),
+        None => true,
+    };
+    ge_intro && lt_fixed
+}
+
+fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    let a_parts = parse_version_nums(a);
+    let b_parts = parse_version_nums(b);
+    let max_len = a_parts.len().max(b_parts.len());
+
+    for i in 0..max_len {
+        let av = *a_parts.get(i).unwrap_or(&0);
+        let bv = *b_parts.get(i).unwrap_or(&0);
+        match av.cmp(&bv) {
+            std::cmp::Ordering::Equal => continue,
+            ord => return ord,
+        }
+    }
+
+    let a_pre = a.split_once('-').map(|(_, pre)| pre);
+    let b_pre = b.split_once('-').map(|(_, pre)| pre);
+    match (a_pre, b_pre) {
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(ap), Some(bp)) => ap.cmp(bp),
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+fn parse_version_nums(v: &str) -> Vec<u64> {
+    let core = v.split(['-', '+']).next().unwrap_or(v);
+    core.split('.')
+        .map(|part| part.parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
+fn parse_osv_severity(adv: &OsvAdvisory) -> Severity {
+    let label = adv
+        .database_specific
+        .as_ref()
+        .and_then(|d| d.severity.as_deref())
+        .unwrap_or("high")
+        .to_ascii_lowercase();
+
+    match label.as_str() {
+        "critical" => Severity::Critical,
+        "high" => Severity::High,
+        "moderate" | "medium" => Severity::Medium,
+        "low" => Severity::Low,
+        _ => Severity::High,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_advisory(id: &str, ecosystem: &str, name: &str, fixed: &str) -> OsvAdvisory {
+        OsvAdvisory {
+            id: id.to_string(),
+            summary: Some(format!("Security issue in {name}")),
+            database_specific: Some(OsvDatabaseSpecific {
+                severity: Some("CRITICAL".to_string()),
+            }),
+            affected: vec![OsvAffected {
+                package: OsvPackage {
+                    ecosystem: ecosystem.to_string(),
+                    name: name.to_string(),
+                },
+                versions: Vec::new(),
+                ranges: vec![OsvRange {
+                    events: vec![
+                        OsvEvent {
+                            introduced: Some("0".to_string()),
+                            fixed: None,
+                        },
+                        OsvEvent {
+                            introduced: None,
+                            fixed: Some(fixed.to_string()),
+                        },
+                    ],
+                }],
+            }],
+        }
+    }
+
+    #[test]
+    fn matches_cargo_lock_against_osv_range_and_fixed_version() {
+        let scanner = DepScanner::new(vec![sample_advisory(
+            "RUSTSEC-2024-0001",
+            "crates.io",
+            "demo-crate",
+            "1.2.0",
+        )]);
+        let lock = "\
+[[package]]
+name = \"demo-crate\"
+version = \"1.1.9\"
+
+[[package]]
+name = \"safe-crate\"
+version = \"2.0.0\"
+";
+        let findings = scanner.scan_file(Path::new("Cargo.lock"), lock);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].id, "RUSTSEC-2024-0001");
+        assert_eq!(findings[0].severity, Severity::Critical);
+        assert!(findings[0].remediation.contains("1.2.0"));
+
+        let patched = "[[package]]\nname = \"demo-crate\"\nversion = \"1.2.0\"\n";
+        assert!(scanner
+            .scan_file(Path::new("Cargo.lock"), patched)
+            .is_empty());
+    }
+
+    #[test]
+    fn matches_package_lock_and_requirements_txt() {
+        let scanner = DepScanner::new(vec![
+            sample_advisory("GHSA-npm-1", "npm", "lodash", "4.17.21"),
+            sample_advisory("GHSA-py-1", "PyPI", "urllib3", "2.0.7"),
+        ]);
+
+        let pkg_lock =
+            r#"{"packages":{"":{"name":"app"},"node_modules/lodash":{"version":"4.17.19"}}}"#;
+        let npm_findings = scanner.scan_file(Path::new("package-lock.json"), pkg_lock);
+        assert_eq!(npm_findings.len(), 1);
+        assert_eq!(npm_findings[0].id, "GHSA-npm-1");
+
+        let reqs = "# prod deps\nurllib3[socks]==2.0.6\nrequests==2.32.0\n";
+        let py_findings = scanner.scan_file(Path::new("requirements.txt"), reqs);
+        assert_eq!(py_findings.len(), 1);
+        assert_eq!(py_findings[0].id, "GHSA-py-1");
+    }
+
+    #[test]
+    fn loads_osv_cache_dir_and_skips_corrupt_json() {
+        let tmp = std::env::temp_dir().join("wolfgate_test_osv_cache");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let valid = r#"{
+            "id": "GHSA-test-1",
+            "summary": "Test",
+            "affected": [
+                {
+                    "package": { "ecosystem": "PyPI", "name": "flask" },
+                    "versions": ["2.0.0"]
+                }
+            ]
+        }"#;
+        fs::write(tmp.join("valid.json"), valid).expect("write valid json");
+        fs::write(tmp.join("broken.json"), "{not valid json").expect("write broken json");
+
+        let scanner = DepScanner::from_cache_dir(&tmp);
+        let findings = scanner.scan_file(Path::new("requirements.txt"), "flask==2.0.0\n");
+        let _ = fs::remove_dir_all(&tmp);
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].id, "GHSA-test-1");
+    }
+}

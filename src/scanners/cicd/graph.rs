@@ -285,7 +285,7 @@ fn is_untrusted_pr_checkout(step: &Step, uses: &str) -> bool {
 
 fn expr_block_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\$\{\{([^}]*)\}\}").expect("expr block regex must be valid"))
+    RE.get_or_init(|| Regex::new(r"(?s)\$\{\{(.*?)\}\}").expect("expr block regex must be valid"))
 }
 
 fn secret_ident_regex() -> &'static Regex {

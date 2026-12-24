@@ -9,6 +9,7 @@ repository = "https://github.com/AyoubElleuch/WolfGate"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 ignore = "0.4"
+owo-colors = "4"
 rayon = "1"
 regex = "1"
 serde = { version = "1", features = ["derive"] }

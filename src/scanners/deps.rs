@@ -124,7 +124,11 @@ impl DepScanner {
 
         for adv in &self.advisories {
             for affected in &adv.affected {
-                if !affected.package.ecosystem.eq_ignore_ascii_case(dep.ecosystem) {
+                if !affected
+                    .package
+                    .ecosystem
+                    .eq_ignore_ascii_case(dep.ecosystem)
+                {
                     continue;
                 }
                 if !affected.package.name.eq_ignore_ascii_case(&dep.name) {

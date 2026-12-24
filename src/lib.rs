@@ -1,0 +1,19 @@
+pub mod baseline;
+pub mod cli;
+pub mod config;
+pub mod model;
+pub mod output;
+pub mod scanners;
+
+/// Returns the WolfGate package version.
+pub fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn version_is_set() {
+        assert!(!crate::version().is_empty());
+    }
+}

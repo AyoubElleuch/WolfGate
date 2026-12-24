@@ -1,0 +1,9 @@
+[package]
+name = "wolfgate"
+version = "0.1.0"
+edition = "2021"
+description = "Offline-first security scanner CLI for apps, APIs, databases, containers, dependencies, secrets, and CI/CD pipelines."
+license = "MIT"
+repository = "https://github.com/AyoubElleuch/WolfGate"
+
+[dependencies]

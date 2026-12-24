@@ -13,6 +13,8 @@ pub struct Config {
     #[serde(default)]
     pub exclude: Vec<String>,
     #[serde(default)]
+    pub ignore_rules: Vec<String>,
+    #[serde(default)]
     pub osv_cache_dir: Option<PathBuf>,
 }
 
@@ -69,6 +71,9 @@ pub fn starter_config() -> &'static str {
        \"node_modules/**\",\n\
        \"tests/fixtures/**\",\n\
      ]\n\
+     \n\
+     # Optional rule IDs to skip in scan results:\n\
+     # ignore_rules = [\"SEC-001\"]\n\
      \n\
      # Optional local directory containing OSV JSON advisories:\n\
      # osv_cache_dir = \".wolfgate-osv\"\n"
@@ -147,6 +152,14 @@ mod tests {
         fs::write(tmp.join(CONFIG_FILE_NAME), starter_config()).expect("write starter config");
         let cfg = Config::load(&tmp);
         assert!(cfg.exclude.contains(&"target/**".to_string()));
+
+        fs::write(
+            tmp.join(CONFIG_FILE_NAME),
+            "ignore_rules = [\"SEC-001\", \"DB-003\"]\n",
+        )
+        .expect("write ignore rules");
+        let filtered = Config::load(&tmp);
+        assert_eq!(filtered.ignore_rules, vec!["SEC-001", "DB-003"]);
 
         fs::write(tmp.join(CONFIG_FILE_NAME), "exclude = [invalid").expect("write broken toml");
         let fallback = Config::load(&tmp);

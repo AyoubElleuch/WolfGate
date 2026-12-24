@@ -28,9 +28,10 @@ wolfgate scan .
 wolfgate scan . --format json --output report.json
 wolfgate scan . --format sarif --output wolfgate.sarif
 wolfgate scan . --baseline .wolfgate-baseline.json --fail-on high
-wolfgate ci .
+wolfgate scan . --category db --skip-rule DB-001
+wolfgate ci . --format sarif --output ci.sarif
 wolfgate db update
-wolfgate baseline save .
+wolfgate baseline save . --exclude "tests/fixtures/**"
 wolfgate probe https://staging.example.com --authorized --expect-auth
 wolfgate rules list
 ```
@@ -38,6 +39,8 @@ wolfgate rules list
 To ignore an intentional finding, add a comment containing `wolfgate:ignore <RULE-ID>` on the
 finding's line or on a comment-only line immediately before it. A trailing comment applies only
 to its own line. Multiple rule IDs may follow the directive, separated by spaces or commas.
+`--skip-rule` skips rule IDs for one `scan`, `--category` keeps only matching categories, and
+`.wolfgate.toml` `ignore_rules = ["SEC-001"]` skips rules in every scan command.
 
 ### Automation Scripts
 

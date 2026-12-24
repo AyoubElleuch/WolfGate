@@ -126,6 +126,29 @@ pub fn run_scanners_with_excludes(
     findings
 }
 
+/// Drops findings whose rule ID is skipped or whose category is outside `categories`.
+///
+/// An empty `categories` list keeps every category. Matching is case-insensitive.
+pub fn filter_findings(
+    findings: Vec<Finding>,
+    ignore_rules: &[String],
+    categories: &[String],
+) -> Vec<Finding> {
+    findings
+        .into_iter()
+        .filter(|finding| {
+            let skipped_rule = ignore_rules
+                .iter()
+                .any(|rule| rule.eq_ignore_ascii_case(&finding.id));
+            let category_allowed = categories.is_empty()
+                || categories
+                    .iter()
+                    .any(|category| category.eq_ignore_ascii_case(&finding.category));
+            !skipped_rule && category_allowed
+        })
+        .collect()
+}
+
 /// Drops findings suppressed by a commented `wolfgate:ignore <RULE-ID>` directive.
 ///
 /// A directive on the finding's line may be a trailing comment. A directive on the
@@ -324,6 +347,21 @@ mod tests {
                 column: None,
             },
         }
+    }
+
+    #[test]
+    fn filters_findings_by_skipped_rules_and_categories() {
+        let mut secret = test_finding("SEC-001", 1);
+        secret.category = "secret".to_string();
+        let mut docker = test_finding("DOC-001", 1);
+        docker.category = "docker".to_string();
+        let findings = vec![secret.clone(), docker.clone()];
+
+        let skipped = filter_findings(findings.clone(), &["sec-001".to_string()], &[]);
+        assert_eq!(skipped, vec![docker.clone()]);
+
+        let only_secret = filter_findings(findings, &[], &["SECRET".to_string()]);
+        assert_eq!(only_secret, vec![secret]);
     }
 
     #[test]

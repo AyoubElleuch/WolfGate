@@ -14,6 +14,7 @@ WolfGate is an offline-first security scanner CLI written in Rust, Bash, and YAM
 - **Database configs and SQL:** Missing TLS (`sslmode=require`), publicly bound ports, default credentials, broad grants or missing RLS, string-interpolated SQL, and missing query timeouts or pool caps.
 - **Dependencies:** Offline lockfile checks (`Cargo.lock`, `package-lock.json`, `requirements.txt`, `go.sum`, `pnpm-lock.yaml`, `yarn.lock`) against a local OSV JSON cache.
 - **GitHub Actions CI/CD:** Attack-path chains (`pull_request_target`), untrusted `${{ github.event.* }}` interpolation in `run:` blocks, unpinned actions, broad `permissions:`, `curl | bash`, and inline secret echoes.
+- **Dangerous code sinks:** Command injection, unsafe eval/deserialization, unescaped HTML/XSS sinks, and broken ciphers (ECB, RC4, DES, `createCipher`) across JS/TS, Python, Go, Rust, Java, PHP, Ruby, and C#.
 
 ## Rules
 

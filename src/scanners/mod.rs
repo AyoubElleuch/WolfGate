@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod cicd;
+pub mod code;
 pub mod db;
 pub mod deps;
 pub mod docker;

@@ -1,0 +1,31 @@
+- id: CODE-001
+  category: code
+  severity: critical
+  title: Command injection sink
+  description: Code passes arguments to a shell or process execution sink that can execute injected commands.
+  remediation: Avoid shell invocation, use argument arrays, and validate or allowlist user-controlled values.
+  pattern: '(?:^|[^.\w>:])exec\s*\(|\bchild_process\.(?:exec|execSync|execFileSync)\s*\(|\b(?:execSync|execFileSync)\s*\(|\bos\.(?:system|popen)\s*\(|\bsubprocess\.(?:call|run|Popen|check_call|check_output)\s*\(.*shell\s*=\s*True|\bexec\.Command\s*\(|\bRuntime\.getRuntime\s*\(\s*\)\.exec\s*\(|\bCommand::new\s*\(\s*["''](?:/bin/)?(?:sh|bash|cmd|powershell)(?:\.exe)?["'']|\b(?:shell_exec|system|passthru|popen|proc_open|IO\.popen|Process\.Start)\s*\('
+
+- id: CODE-002
+  category: code
+  severity: high
+  title: Unsafe eval or deserialization
+  description: Code uses dynamic evaluation or an unsafe deserialization loader on untrusted data.
+  remediation: Remove dynamic evaluation and use safe parsers such as SafeLoader, JSON, or typed data formats.
+  pattern: '(?i)\beval\s*\(|\bexec\s*\(|\bnew\s+function\s*\(|\byaml\.(?:load|unsafe_load)\s*\(|\b(?:pickle|marshal|dill)\.loads?\s*\(|\b(?:unserialize|psych\.(?:load|unsafe_load))\s*\(|\bobjectinputstream\s*\(|\bbinaryformatter\b'
+
+- id: CODE-003
+  category: code
+  severity: medium
+  title: Unescaped HTML/XSS sink
+  description: Code writes dynamically generated content into an HTML or template sink without sanitization.
+  remediation: Escape output for the target context or sanitize trusted HTML with a library such as DOMPurify.
+  pattern: '(?i)\.(?:inner|outer)html\s*=\s*[^=]|document\.write\s*\(|insertadjacenthtml\s*\(|dangerouslysetinnerhtml|\.html_safe\b|html\.raw\s*\(|render_template_string\s*\(|v-html\s*=\s*[^=]|echo\s+\$_(?:get|post|request|cookie)\b'
+
+- id: CODE-004
+  category: code
+  severity: medium
+  title: Broken or deprecated cipher
+  description: Code uses ECB mode, RC4, DES, or the deprecated createCipher API.
+  remediation: Use authenticated encryption such as AES-GCM with a random nonce and a modern cipher library.
+  pattern: '(?i)\bcreatecipher\s*\(|\bMODE_(?:ecb|rc4|des)\b|(?:^|[^A-Za-z0-9_])(?:ecb|rc4|arc4|3des|desede|des)\b'

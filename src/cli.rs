@@ -8,6 +8,7 @@ use crate::output;
 use crate::probe;
 use crate::scanners::api::ApiScanner;
 use crate::scanners::cicd::CicdScanner;
+use crate::scanners::code::CodeScanner;
 use crate::scanners::db::DbScanner;
 use crate::scanners::deps::DepScanner;
 use crate::scanners::docker::DockerScanner;
@@ -64,6 +65,10 @@ const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
     ),
     ("DB-004", "critical", "String-interpolated SQL query"),
     ("DB-005", "medium", "Disabled DB timeout or pool cap"),
+    ("CODE-001", "critical", "Command injection sink"),
+    ("CODE-002", "high", "Unsafe eval or deserialization"),
+    ("CODE-003", "medium", "Unescaped HTML/XSS sink"),
+    ("CODE-004", "medium", "Broken or deprecated cipher"),
 ];
 
 /// WolfGate offline-first security scanner CLI.
@@ -312,6 +317,7 @@ fn build_scanners(cache_dir: &Path) -> Vec<Box<dyn Scanner>> {
         Box::new(DockerScanner::new()),
         Box::new(ApiScanner::new()),
         Box::new(DbScanner::new()),
+        Box::new(CodeScanner::new()),
         Box::new(CicdScanner::new()),
         Box::new(DepScanner::from_cache_dir(cache_dir)),
     ]

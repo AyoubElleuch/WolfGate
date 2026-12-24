@@ -37,9 +37,17 @@ struct CompiledApiRule {
 }
 
 /// Scans application code and config files for API and token/session security issues.
+///
+/// Route auth-guard checks (`AUTH-004`) use line-window heuristics for Express/Fastify/Hono/Koa
+/// and Flask/FastAPI route declarations; router-level `.use()` / `APIRouter(dependencies=...)`
+/// guards in the same file suppress per-route findings.
 pub struct ApiScanner {
     rules: Vec<CompiledApiRule>,
     plain_http_regex: Regex,
+    express_route_regex: Regex,
+    py_route_regex: Regex,
+    auth_guard_regex: Regex,
+    file_guard_regex: Regex,
 }
 
 impl Default for ApiScanner {
@@ -73,10 +81,28 @@ impl ApiScanner {
 
         let plain_http_regex = Regex::new(r#"http://([A-Za-z0-9.-]+(?::\d+)?(?:/[^\s"'`<>?#]*)?)"#)
             .expect("plain http regex must be valid");
+        let express_route_regex =
+            Regex::new(r#"(?i)\b(?:app|router|server|api)\.(get|post|put|patch|delete)\s*\(\s*["'`]([^"'`]+)["'`]"#)
+                .expect("express route regex must be valid");
+        let py_route_regex =
+            Regex::new(r#"(?i)@\s*(?:app|router|bp|blueprint)\.(get|post|put|patch|delete)\s*\(\s*["']([^"']+)["']"#)
+                .expect("python route regex must be valid");
+        let auth_guard_regex = Regex::new(
+            r"(?i)(?:\b(?:require_?auth|authenticate(?:d)?|auth_?middleware|auth_?guard|with_?auth|check_?auth|is_?authenticated|verify_?token|verify_?jwt|jwt_?required|jwt_?auth|login_?required|permission_?required|requires_?auth|requires_?role|get_?server_?session|get_?session|get_?current_?user|current_?user|get_?user|require_?user|require_?admin|require_?role|check_?role|protect|auth_?required|validate_?token|session_?auth|api_?key_?auth|authorization|x-api-key)\b|Security\s*\(|Depends\s*\([^)]*(?:auth|user|token|session|perm)|\bauth\s*\(\s*\))",
+        )
+        .expect("auth guard regex must be valid");
+        let file_guard_regex = Regex::new(
+            r"(?i)(?:\b(?:app|router|server|api)\.use\s*\([^)]*(?:auth|jwt|session|token|protect|guard|verify)|\bAPIRouter\s*\([^)]*dependencies\s*=|\bbefore_request\b)",
+        )
+        .expect("file guard regex must be valid");
 
         Self {
             rules,
             plain_http_regex,
+            express_route_regex,
+            py_route_regex,
+            auth_guard_regex,
+            file_guard_regex,
         }
     }
 }
@@ -168,8 +194,222 @@ impl Scanner for ApiScanner {
             }
         }
 
+        self.scan_route_auth_guards(path, &file_str, content, &mut findings);
+
         findings
     }
+}
+
+impl ApiScanner {
+    fn scan_route_auth_guards(
+        &self,
+        path: &Path,
+        file_str: &str,
+        content: &str,
+        findings: &mut Vec<Finding>,
+    ) {
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return;
+        };
+        let lower_ext = ext.to_ascii_lowercase();
+        let is_js_ts = matches!(
+            lower_ext.as_str(),
+            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs"
+        );
+        let is_py = lower_ext == "py";
+        if !is_js_ts && !is_py {
+            return;
+        }
+
+        let lines: Vec<&str> = content.lines().collect();
+        if lines
+            .iter()
+            .filter(|l| !is_comment_line(l))
+            .any(|l| self.file_guard_regex.is_match(l))
+        {
+            return;
+        }
+
+        let route_regex = if is_py {
+            &self.py_route_regex
+        } else {
+            &self.express_route_regex
+        };
+
+        for (idx, line) in lines.iter().enumerate() {
+            if is_comment_line(line) {
+                continue;
+            }
+            let Some(caps) = route_regex.captures(line) else {
+                continue;
+            };
+            let Some(full_match) = caps.get(0) else {
+                continue;
+            };
+            let method = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let route_path = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            if !route_needs_auth(method, route_path) {
+                continue;
+            }
+
+            let start = if is_py {
+                let mut s = idx;
+                while s > 0 && idx - s < 3 {
+                    let prev = lines[s - 1].trim();
+                    if prev.starts_with('@') {
+                        s -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                s
+            } else {
+                idx
+            };
+
+            let end = if !is_py && line.trim_end().ends_with(");") && !line.contains('{') {
+                idx + 1
+            } else {
+                let limit = (idx + 10).min(lines.len());
+                let mut e = idx + 1;
+                let mut saw_py_def = false;
+                while e < limit {
+                    let next_line = lines[e];
+                    let trimmed = next_line.trim_start();
+                    if route_regex.is_match(next_line) {
+                        break;
+                    }
+                    if is_py {
+                        if saw_py_def
+                            && (trimmed.starts_with('@')
+                                || trimmed.starts_with("def ")
+                                || trimmed.starts_with("async def "))
+                        {
+                            break;
+                        }
+                        if trimmed.starts_with("def ") || trimmed.starts_with("async def ") {
+                            saw_py_def = true;
+                        }
+                    }
+                    e += 1;
+                }
+                e
+            };
+
+            let window: String = lines[start..end]
+                .iter()
+                .filter(|l| !is_comment_line(l))
+                .copied()
+                .collect::<Vec<&str>>()
+                .join("\n");
+
+            if self.auth_guard_regex.is_match(&window) {
+                continue;
+            }
+
+            let evidence = line.trim().to_string();
+            let fingerprint = compute_fingerprint("AUTH-004", file_str, &evidence);
+            findings.push(Finding {
+                id: "AUTH-004".to_string(),
+                fingerprint,
+                category: "auth".to_string(),
+                severity: Severity::High,
+                title: "API route missing authentication guard".to_string(),
+                description: format!(
+                    "Route `{}` ({}) has no visible authentication middleware, decorator, or session check.",
+                    route_path,
+                    method.to_ascii_uppercase()
+                ),
+                remediation: String::from(
+                    "Attach an authentication guard/middleware or verify the caller's session or token before handling the request.",
+                ),
+                evidence,
+                location: Location {
+                    file: file_str.to_string(),
+                    line: Some(idx + 1),
+                    column: Some(full_match.start() + 1),
+                },
+            });
+        }
+    }
+}
+
+fn is_comment_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("//")
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+}
+
+fn route_needs_auth(method: &str, route_path: &str) -> bool {
+    let lower_path = route_path.to_ascii_lowercase();
+    if lower_path == "/" {
+        return false;
+    }
+
+    const PUBLIC_SEGMENTS: &[&str] = &[
+        "/health",
+        "/healthz",
+        "/ready",
+        "/readyz",
+        "/live",
+        "/livez",
+        "/ping",
+        "/status",
+        "/metrics",
+        "/version",
+        "/login",
+        "/signin",
+        "/sign-in",
+        "/signup",
+        "/sign-up",
+        "/register",
+        "/logout",
+        "/oauth",
+        "/callback",
+        "/forgot-password",
+        "/reset-password",
+        "/public",
+        "/static",
+        "/assets",
+        "/docs",
+        "/swagger",
+        "/openapi",
+        "/favicon",
+        "/webhook",
+    ];
+    if PUBLIC_SEGMENTS.iter().any(|seg| lower_path.contains(seg)) {
+        return false;
+    }
+
+    if matches!(
+        method.to_ascii_lowercase().as_str(),
+        "post" | "put" | "patch" | "delete"
+    ) {
+        return true;
+    }
+
+    const SENSITIVE_GET_SEGMENTS: &[&str] = &[
+        "/admin",
+        "/internal",
+        "/private",
+        "/account",
+        "/profile",
+        "/users",
+        "/billing",
+        "/payments",
+        "/orders",
+        "/settings",
+        "/keys",
+        "/secrets",
+        "/tokens",
+        "/roles",
+        "/permissions",
+    ];
+    SENSITIVE_GET_SEGMENTS
+        .iter()
+        .any(|seg| lower_path.contains(seg))
 }
 
 fn is_scannable_file(path: &Path, normalized_path: &str) -> bool {
@@ -260,6 +500,46 @@ const cookie = { httpOnly: true, secure: true, sameSite: \"lax\" };
             .is_empty());
         assert!(scanner
             .scan_file(Path::new("README.md"), "http://api.acme.io")
+            .is_empty());
+    }
+
+    #[test]
+    fn flags_unguarded_routes_and_allows_guarded_or_public_routes() {
+        let scanner = ApiScanner::new();
+        let js_routes = "\
+app.get(\"/health\", healthHandler);
+app.post(\"/auth/login\", loginHandler);
+app.delete(\"/api/users/:id\", deleteUser);
+app.get(\"/admin/audit\", listAuditLogs);
+app.post(\"/api/orders\", requireAuth, createOrder);
+";
+        let js_findings = scanner.scan_file(Path::new("src/routes.ts"), js_routes);
+        let auth4: Vec<_> = js_findings.iter().filter(|f| f.id == "AUTH-004").collect();
+        assert_eq!(auth4.len(), 2);
+        assert_eq!(auth4[0].location.line, Some(3));
+        assert_eq!(auth4[1].location.line, Some(4));
+
+        let py_routes = "\
+@app.post(\"/api/items\")
+def create_item(payload: dict):
+    return payload
+
+@login_required
+@app.delete(\"/api/items/<id>\")
+def delete_item(id: int):
+    return id
+";
+        let py_findings = scanner.scan_file(Path::new("app/views.py"), py_routes);
+        assert_eq!(py_findings.len(), 1);
+        assert_eq!(py_findings[0].id, "AUTH-004");
+        assert_eq!(py_findings[0].location.line, Some(1));
+
+        let router_guarded = "\
+router.use(authMiddleware);
+router.delete(\"/api/users/:id\", deleteUser);
+";
+        assert!(scanner
+            .scan_file(Path::new("src/admin.ts"), router_guarded)
             .is_empty());
     }
 }

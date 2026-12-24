@@ -48,10 +48,15 @@ fn scans_vuln_api_db_fixture_and_masks_db_password() {
     assert!(ids.contains(&"API-001"));
     assert!(ids.contains(&"API-002"));
     assert!(ids.contains(&"AUTH-002"));
+    assert!(ids.contains(&"AUTH-004"));
     assert!(ids.contains(&"DB-001"));
     assert!(ids.contains(&"DB-003"));
     assert!(ids.contains(&"DB-004"));
     assert!(ids.contains(&"DB-005"));
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| f.id == "DB-003" && f.title.contains("Row-Level Security")));
     assert!(!stdout.contains("FakeFixturePass99"));
 }
 

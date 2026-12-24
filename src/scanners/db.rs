@@ -530,8 +530,10 @@ mod tests {
     fn flags_db_tls_and_admin_role_with_masked_password() {
         let scanner = DbScanner::new();
         let fake_pass = format!("{}ProdPass9911", "db");
-        let content =
-            format!("DATABASE_URL = \"postgres://postgres:{fake_pass}@db.acme.io:5432/app\"\n");
+        let content = format!(
+            // wolfgate:ignore DB-001 DB-003
+            "DATABASE_URL = \"postgres://postgres:{fake_pass}@db.acme.io:5432/app\"\n"
+        );
 
         let findings = scanner.scan_file(Path::new("config.toml"), &content);
         let ids: Vec<&str> = findings.iter().map(|f| f.id.as_str()).collect();
@@ -546,8 +548,12 @@ mod tests {
     #[test]
     fn flags_exposed_ports_privileges_sqli_and_timeouts() {
         let scanner = DbScanner::new();
+        // wolfgate:ignore DB-002
         let compose = "ports:\n  - \"5432:5432\"\nPOSTGRES_PASSWORD: postgres\n";
+        // The SQL literal's statement timeout also matches API-003.
+        // wolfgate:ignore DB-003 API-003
         let sql = "GRANT ALL ON TABLE users TO public;\nstatement_timeout = 0\n";
+        // wolfgate:ignore DB-004
         let code = "const q = `SELECT * FROM users WHERE id = ${userId}`;\n";
 
         let compose_ids: Vec<String> = scanner
@@ -569,6 +575,47 @@ mod tests {
         let code_findings = scanner.scan_file(Path::new("src/repo.ts"), code);
         assert_eq!(code_findings.len(), 1);
         assert_eq!(code_findings[0].id, "DB-004");
+    }
+
+    #[test]
+    fn db_004_requires_sql_clause_context() {
+        let scanner = DbScanner::new();
+        let code = concat!(
+            "const prose = `Please select a plan ${plan}`;\n",
+            "const selectOnly = `SELECT * ${columns}`;\n",
+            "const del = `DELETE FROM users WHERE id = ${id}`;\n", // wolfgate:ignore DB-004
+            "const upd = f\"UPDATE users SET name = {name}\";\n",
+            "const ins = format!(\"INSERT INTO users (name) VALUES ('{}')\", name);\n",
+            "const selectCols = `SELECT ${columns} FROM users`;\n", // wolfgate:ignore DB-004
+            "const updateTable = `UPDATE ${table} SET name = 'x'`;\n", // wolfgate:ignore DB-004
+            "const fSelect = f\"SELECT {cols} FROM users\";\n",
+            "const fmtUpdate = format!(\"UPDATE {} SET name = 'x'\", table);\n",
+            "const interpFirst = `${prefix} SELECT * FROM users`;\n", // wolfgate:ignore DB-004
+            "const proseUpdate = `Update ${name} from ${old}`;\n",
+            "const proseSelect = `Please select ${plan} set up your account`;\n",
+            "const fProse = f\"Update {name} from {old}\";\n",
+            "const fmtProse = format!(\"Update {} from {}\", name, old);\n",
+            "const noBoundary = `preselect ${cols} FROM users`;\n",
+        );
+        let lines: Vec<Option<usize>> = scanner
+            .scan_file(Path::new("src/repo.ts"), code)
+            .into_iter()
+            .filter(|f| f.id == "DB-004")
+            .map(|f| f.location.line)
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                Some(3),
+                Some(4),
+                Some(5),
+                Some(6),
+                Some(7),
+                Some(8),
+                Some(9),
+                Some(10)
+            ]
+        );
     }
 
     #[test]
@@ -603,6 +650,7 @@ GRANT ALL PRIVILEGES
             && f.description.contains("public.orders")));
         assert!(findings
             .iter()
+            // wolfgate:ignore DB-003
             .any(|f| f.location.line == Some(6) && f.evidence.contains("GRANT ALL PRIVILEGES ON")));
     }
 }

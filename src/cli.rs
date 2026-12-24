@@ -8,11 +8,12 @@ use crate::output;
 use crate::probe;
 use crate::scanners::api::ApiScanner;
 use crate::scanners::cicd::CicdScanner;
+use crate::scanners::code::CodeScanner;
 use crate::scanners::db::DbScanner;
 use crate::scanners::deps::DepScanner;
 use crate::scanners::docker::DockerScanner;
 use crate::scanners::secrets::SecretScanner;
-use crate::scanners::{run_scanners_with_excludes, Scanner};
+use crate::scanners::{filter_findings, run_scanners_with_excludes, Scanner};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -64,6 +65,10 @@ const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
     ),
     ("DB-004", "critical", "String-interpolated SQL query"),
     ("DB-005", "medium", "Disabled DB timeout or pool cap"),
+    ("CODE-001", "critical", "Command injection sink"),
+    ("CODE-002", "high", "Unsafe eval or deserialization"),
+    ("CODE-003", "medium", "Unescaped HTML/XSS sink"),
+    ("CODE-004", "medium", "Broken or deprecated cipher"),
 ];
 
 /// WolfGate offline-first security scanner CLI.
@@ -123,6 +128,14 @@ pub struct ScanArgs {
     #[arg(long)]
     pub exclude: Vec<String>,
 
+    /// Rule IDs to skip in scan results (repeatable).
+    #[arg(long)]
+    pub skip_rule: Vec<String>,
+
+    /// Restrict results to these categories (repeatable).
+    #[arg(long)]
+    pub category: Vec<String>,
+
     /// Write the report to a file instead of stdout.
     #[arg(long)]
     pub output: Option<PathBuf>,
@@ -137,6 +150,22 @@ pub struct CiArgs {
     /// Repository path containing `.github/workflows`.
     #[arg(default_value = ".")]
     pub path: PathBuf,
+
+    /// Output format for the scan report.
+    #[arg(long, value_enum, default_value_t = OutputFormat::Terminal)]
+    pub format: OutputFormat,
+
+    /// Minimum severity that causes a non-zero exit code (1).
+    #[arg(long, value_enum, default_value_t = FailOnSeverity::High)]
+    pub fail_on: FailOnSeverity,
+
+    /// Baseline JSON file used to filter previously known findings.
+    #[arg(long)]
+    pub baseline: Option<PathBuf>,
+
+    /// Write the report to a file instead of stdout.
+    #[arg(long)]
+    pub output: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -186,6 +215,10 @@ pub enum BaselineCommand {
         /// Destination path for the baseline JSON file.
         #[arg(long, default_value = ".wolfgate-baseline.json")]
         output: PathBuf,
+
+        /// Glob patterns to exclude from scanning (repeatable).
+        #[arg(long)]
+        exclude: Vec<String>,
     },
 }
 
@@ -200,6 +233,8 @@ pub enum OutputFormat {
     Terminal,
     Json,
     Sarif,
+    Github,
+    Markdown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -245,12 +280,44 @@ fn resolve_osv_cache_dir(config: &Config) -> PathBuf {
         .unwrap_or_else(db_update::default_cache_dir)
 }
 
+fn load_baseline(path: Option<&Path>) -> Result<Option<Baseline>, String> {
+    path.map(Baseline::load).transpose()
+}
+
+fn emit_report(
+    report: &ScanReport,
+    format: OutputFormat,
+    output_path: Option<&Path>,
+    fail_on: Severity,
+) -> u8 {
+    let use_color = output_path.is_none() && output::terminal::stdout_supports_color();
+    let rendered = match output::render_report(report, format, use_color) {
+        Ok(text) => text,
+        Err(err) => {
+            eprintln!("wolfgate error: {err}");
+            return EXIT_ERROR;
+        }
+    };
+
+    if let Some(path) = output_path {
+        if let Err(err) = fs::write(path, rendered) {
+            eprintln!("wolfgate error: failed to write {}: {err}", path.display());
+            return EXIT_ERROR;
+        }
+    } else {
+        print!("{rendered}");
+    }
+
+    exit_code_for_report(report, fail_on)
+}
+
 fn build_scanners(cache_dir: &Path) -> Vec<Box<dyn Scanner>> {
     vec![
         Box::new(SecretScanner::new()),
         Box::new(DockerScanner::new()),
         Box::new(ApiScanner::new()),
         Box::new(DbScanner::new()),
+        Box::new(CodeScanner::new()),
         Box::new(CicdScanner::new()),
         Box::new(DepScanner::from_cache_dir(cache_dir)),
     ]
@@ -265,8 +332,13 @@ pub fn run(cli: Cli) -> u8 {
             command: DbCommand::Update { feed },
         } => run_db_update(feed.as_deref()),
         Command::Baseline {
-            command: BaselineCommand::Save { path, output },
-        } => run_baseline_save(&path, &output),
+            command:
+                BaselineCommand::Save {
+                    path,
+                    output,
+                    exclude,
+                },
+        } => run_baseline_save(&path, &output, &exclude),
         Command::Init => run_init(Path::new(".")),
         Command::Rules {
             command: RulesCommand::List,
@@ -286,6 +358,13 @@ fn run_scan(args: ScanArgs) -> u8 {
     }
 
     let config = Config::load(&args.path);
+    let baseline = match load_baseline(args.baseline.as_deref()) {
+        Ok(baseline) => baseline,
+        Err(err) => {
+            eprintln!("wolfgate error: {err}");
+            return EXIT_ERROR;
+        }
+    };
     let cache_dir = resolve_osv_cache_dir(&config);
     if args.update_db {
         if let Err(err) = db_update::update_cache(&cache_dir, None) {
@@ -301,39 +380,20 @@ fn run_scan(args: ScanArgs) -> u8 {
 
     let scanners = build_scanners(&cache_dir);
     let mut findings = run_scanners_with_excludes(&args.path, &scanners, &excludes);
-    if let Some(baseline_path) = &args.baseline {
-        match Baseline::load(baseline_path) {
-            Ok(baseline) => findings = baseline.filter_new(findings),
-            Err(err) => {
-                eprintln!("wolfgate error: {err}");
-                return EXIT_ERROR;
-            }
-        }
+    let mut ignore_rules = config.ignore_rules;
+    ignore_rules.extend(args.skip_rule);
+    findings = filter_findings(findings, &ignore_rules, &args.category);
+    if let Some(baseline) = baseline {
+        findings = baseline.filter_new(findings);
     }
     let report = ScanReport::new(args.path.display().to_string(), findings);
 
-    let use_color = args.output.is_none() && output::terminal::stdout_supports_color();
-    let rendered = match output::render_report(&report, args.format, use_color) {
-        Ok(text) => text,
-        Err(err) => {
-            eprintln!("wolfgate error: {err}");
-            return EXIT_ERROR;
-        }
-    };
-
-    if let Some(out_path) = args.output {
-        if let Err(err) = fs::write(&out_path, rendered) {
-            eprintln!(
-                "wolfgate error: failed to write {}: {err}",
-                out_path.display()
-            );
-            return EXIT_ERROR;
-        }
-    } else {
-        print!("{rendered}");
-    }
-
-    exit_code_for_report(&report, args.fail_on.into())
+    emit_report(
+        &report,
+        args.format,
+        args.output.as_deref(),
+        args.fail_on.into(),
+    )
 }
 
 fn run_ci(args: CiArgs) -> u8 {
@@ -342,20 +402,27 @@ fn run_ci(args: CiArgs) -> u8 {
     }
 
     let config = Config::load(&args.path);
-    let scanners: Vec<Box<dyn Scanner>> = vec![Box::new(CicdScanner::new())];
-    let findings = run_scanners_with_excludes(&args.path, &scanners, &config.exclude);
-    let report = ScanReport::new(args.path.display().to_string(), findings);
-
-    let use_color = output::terminal::stdout_supports_color();
-    match output::render_report(&report, OutputFormat::Terminal, use_color) {
-        Ok(rendered) => print!("{rendered}"),
+    let baseline = match load_baseline(args.baseline.as_deref()) {
+        Ok(baseline) => baseline,
         Err(err) => {
             eprintln!("wolfgate error: {err}");
             return EXIT_ERROR;
         }
+    };
+    let scanners: Vec<Box<dyn Scanner>> = vec![Box::new(CicdScanner::new())];
+    let mut findings = run_scanners_with_excludes(&args.path, &scanners, &config.exclude);
+    findings = filter_findings(findings, &config.ignore_rules, &[]);
+    if let Some(baseline) = baseline {
+        findings = baseline.filter_new(findings);
     }
+    let report = ScanReport::new(args.path.display().to_string(), findings);
 
-    exit_code_for_report(&report, Severity::High)
+    emit_report(
+        &report,
+        args.format,
+        args.output.as_deref(),
+        args.fail_on.into(),
+    )
 }
 
 fn run_db_update(feed: Option<&str>) -> u8 {
@@ -378,15 +445,18 @@ fn run_db_update(feed: Option<&str>) -> u8 {
     }
 }
 
-fn run_baseline_save(path: &Path, output: &Path) -> u8 {
+fn run_baseline_save(path: &Path, output: &Path, exclude: &[String]) -> u8 {
     if !ensure_path_exists(path) {
         return EXIT_ERROR;
     }
 
     let config = Config::load(path);
     let cache_dir = resolve_osv_cache_dir(&config);
+    let mut excludes = config.exclude.clone();
+    excludes.extend_from_slice(exclude);
     let scanners = build_scanners(&cache_dir);
-    let findings = run_scanners_with_excludes(path, &scanners, &config.exclude);
+    let findings = run_scanners_with_excludes(path, &scanners, &excludes);
+    let findings = filter_findings(findings, &config.ignore_rules, &[]);
     let baseline = Baseline::from_findings(&findings);
 
     if let Err(err) = baseline.save(output) {
@@ -420,28 +490,12 @@ fn run_probe(args: ProbeArgs) -> u8 {
 
     let safe_target = db_update::redact_url(&args.url);
     let report = ScanReport::new(safe_target, findings);
-    let use_color = args.output.is_none() && output::terminal::stdout_supports_color();
-    let rendered = match output::render_report(&report, args.format, use_color) {
-        Ok(text) => text,
-        Err(err) => {
-            eprintln!("wolfgate error: {err}");
-            return EXIT_ERROR;
-        }
-    };
-
-    if let Some(out_path) = args.output {
-        if let Err(err) = fs::write(&out_path, rendered) {
-            eprintln!(
-                "wolfgate error: failed to write {}: {err}",
-                out_path.display()
-            );
-            return EXIT_ERROR;
-        }
-    } else {
-        print!("{rendered}");
-    }
-
-    exit_code_for_report(&report, args.fail_on.into())
+    emit_report(
+        &report,
+        args.format,
+        args.output.as_deref(),
+        args.fail_on.into(),
+    )
 }
 
 fn run_init(dir: &Path) -> u8 {
@@ -488,6 +542,14 @@ mod tests {
             "target/**",
             "--exclude",
             "*.lock",
+            "--skip-rule",
+            "SEC-001",
+            "--skip-rule",
+            "DB-003",
+            "--category",
+            "secret",
+            "--category",
+            "db",
             "--update-db",
         ])
         .expect("parse custom scan");
@@ -497,6 +559,8 @@ mod tests {
                 assert_eq!(args.format, OutputFormat::Sarif);
                 assert_eq!(args.fail_on, FailOnSeverity::Critical);
                 assert_eq!(args.exclude, vec!["target/**", "*.lock"]);
+                assert_eq!(args.skip_rule, vec!["SEC-001", "DB-003"]);
+                assert_eq!(args.category, vec!["secret", "db"]);
                 assert!(args.update_db);
             }
             _ => panic!("expected scan command"),
@@ -504,8 +568,67 @@ mod tests {
     }
 
     #[test]
+    fn parses_ci_and_baseline_flags() {
+        let ci_cli = Cli::try_parse_from([
+            "wolfgate",
+            "ci",
+            "repo",
+            "--format",
+            "json",
+            "--fail-on",
+            "critical",
+            "--baseline",
+            "base.json",
+            "--output",
+            "out.json",
+        ])
+        .expect("parse ci flags");
+        match ci_cli.command {
+            Command::Ci(args) => {
+                assert_eq!(args.path, PathBuf::from("repo"));
+                assert_eq!(args.format, OutputFormat::Json);
+                assert_eq!(args.fail_on, FailOnSeverity::Critical);
+                assert_eq!(args.baseline, Some(PathBuf::from("base.json")));
+                assert_eq!(args.output, Some(PathBuf::from("out.json")));
+            }
+            _ => panic!("expected ci command"),
+        }
+
+        let baseline_cli = Cli::try_parse_from([
+            "wolfgate",
+            "baseline",
+            "save",
+            "repo",
+            "--output",
+            "base.json",
+            "--exclude",
+            "target/**",
+            "--exclude",
+            "*.lock",
+        ])
+        .expect("parse baseline save flags");
+        match baseline_cli.command {
+            Command::Baseline {
+                command:
+                    BaselineCommand::Save {
+                        path,
+                        output,
+                        exclude,
+                    },
+            } => {
+                assert_eq!(path, PathBuf::from("repo"));
+                assert_eq!(output, PathBuf::from("base.json"));
+                assert_eq!(exclude, vec!["target/**", "*.lock"]);
+            }
+            _ => panic!("expected baseline save command"),
+        }
+    }
+
+    #[test]
     fn parses_all_subcommands() {
         assert!(Cli::try_parse_from(["wolfgate", "ci", "."]).is_ok());
+        assert!(Cli::try_parse_from(["wolfgate", "scan", ".", "--format", "github"]).is_ok());
+        assert!(Cli::try_parse_from(["wolfgate", "ci", ".", "--format", "markdown"]).is_ok());
         assert!(Cli::try_parse_from(["wolfgate", "db", "update"]).is_ok());
         assert!(Cli::try_parse_from(["wolfgate", "baseline", "save", "."]).is_ok());
         assert!(Cli::try_parse_from(["wolfgate", "init"]).is_ok());

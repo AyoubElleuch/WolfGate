@@ -8,12 +8,13 @@ WolfGate is an offline-first security scanner CLI written in Rust, Bash, and YAM
 
 ## What It Checks
 
-- **Secrets:** Known key prefixes, high-entropy strings, and private key headers. Output always masks secret values (e.g. `AKIA****XY`).
+- **Secrets:** Known key prefixes (cloud, AI, package registry, and Git providers), high-entropy strings, and private key headers. Output always masks secret values (e.g. `AKIA****XY`).
 - **Docker and `.env`:** Root `USER`, `:latest` base images, `ADD` URLs, and committed `.env` files with values.
-- **API and session security:** Plain `http://` endpoints, disabled TLS checks, permissive CORS, missing rate limits or timeouts, weak JWT settings, missing cookie flags (`HttpOnly`, `Secure`, `SameSite`), and tokens in URLs or logs.
+- **API and session security:** Plain `http://` endpoints, disabled TLS checks, permissive CORS, missing rate limits or timeouts, weak JWT settings, missing cookie flags (`HttpOnly`, `Secure`, `SameSite`), tokens in URLs or logs, and unguarded Express, FastAPI, Flask, and Next.js App Router routes.
 - **Database configs and SQL:** Missing TLS (`sslmode=require`), publicly bound ports, default credentials, broad grants or missing RLS, string-interpolated SQL, and missing query timeouts or pool caps.
-- **Dependencies:** Offline lockfile checks (`Cargo.lock`, `package-lock.json`, `requirements.txt`) against a local OSV JSON cache.
+- **Dependencies:** Offline lockfile checks (`Cargo.lock`, `package-lock.json`, `requirements.txt`, `go.sum`, `pnpm-lock.yaml`, `yarn.lock`) against a local OSV JSON cache.
 - **GitHub Actions CI/CD:** Attack-path chains (`pull_request_target`), untrusted `${{ github.event.* }}` interpolation in `run:` blocks, unpinned actions, broad `permissions:`, `curl | bash`, and inline secret echoes.
+- **Dangerous code sinks:** Command injection, unsafe eval/deserialization, unescaped HTML/XSS sinks, and broken ciphers (ECB, RC4, DES, `createCipher`) across JS/TS, Python, Go, Rust, Java, PHP, Ruby, and C#.
 
 ## Rules
 
@@ -28,12 +29,24 @@ wolfgate scan .
 wolfgate scan . --format json --output report.json
 wolfgate scan . --format sarif --output wolfgate.sarif
 wolfgate scan . --baseline .wolfgate-baseline.json --fail-on high
-wolfgate ci .
+wolfgate scan . --category db --skip-rule DB-001
+wolfgate scan . --format github
+wolfgate scan . --format markdown
+wolfgate ci . --format sarif --output ci.sarif
 wolfgate db update
-wolfgate baseline save .
+wolfgate baseline save . --exclude "tests/fixtures/**"
 wolfgate probe https://staging.example.com --authorized --expect-auth
 wolfgate rules list
 ```
+
+To ignore an intentional finding, add a comment containing `wolfgate:ignore <RULE-ID>` on the
+finding's line or on a comment-only line immediately before it. A trailing comment applies only
+to its own line. Multiple rule IDs may follow the directive, separated by spaces or commas.
+`--skip-rule` skips rule IDs for one `scan`, `--category` keeps only matching categories, and
+`.wolfgate.toml` `ignore_rules = ["SEC-001"]` skips rules in every scan command.
+`--format github` emits escaped workflow commands for inline annotations. GitHub caps annotation
+display at 10 errors and 10 warnings per step, so large reports may be truncated in the PR view.
+`--format markdown` prints a summary table for `$GITHUB_STEP_SUMMARY` or PR comments.
 
 ### Automation Scripts
 

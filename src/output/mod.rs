@@ -1,6 +1,8 @@
-//! Report formatters for terminal, JSON, and SARIF output.
+//! Report formatters for terminal, JSON, SARIF, GitHub annotations, and Markdown output.
 
+pub mod github;
 pub mod json;
+pub mod markdown;
 pub mod sarif;
 pub mod terminal;
 
@@ -21,5 +23,7 @@ pub fn render_report(
         OutputFormat::Sarif => {
             sarif::format_report(report).map_err(|err| format!("failed to format SARIF: {err}"))
         }
+        OutputFormat::Github => Ok(github::format_report(report)),
+        OutputFormat::Markdown => Ok(markdown::format_report(report)),
     }
 }

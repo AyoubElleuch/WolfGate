@@ -24,6 +24,7 @@ const OSV_ECOSYSTEMS: &[(&str, &str)] = &[
     ("crates.io", "crates-io.json"),
     ("npm", "npm.json"),
     ("PyPI", "pypi.json"),
+    ("Go", "go.json"),
 ];
 const MAX_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ZIP_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
@@ -430,6 +431,7 @@ mod tests {
         assert!(validate_feed_url("file:///etc/passwd").is_err());
         assert!(validate_feed_url("https://").is_err());
 
+        // wolfgate:ignore AUTH-003
         let redacted = redact_url("https://user:secretpass@feeds.acme.io/osv.json?token=abc#frag");
         assert_eq!(redacted, "https://****@feeds.acme.io/osv.json?****");
         assert!(!redacted.contains("secretpass"));
@@ -438,6 +440,9 @@ mod tests {
 
     #[test]
     fn ingests_json_and_zip_feeds_offline_and_loads_in_dep_scanner() {
+        assert!(OSV_ECOSYSTEMS
+            .iter()
+            .any(|(ecosystem, file)| *ecosystem == "Go" && *file == "go.json"));
         let dir = temp_cache_dir("db_ingest");
         let feed_json = br#"[{
             "id": "GHSA-custom-1",

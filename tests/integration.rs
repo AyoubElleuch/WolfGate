@@ -125,7 +125,162 @@ fn baseline_save_and_diff_reports_only_new_findings() {
         serde_json::from_slice(&new_scan.stdout).expect("valid json report");
     assert!(new_report.findings.iter().any(|f| f.id == "DOC-001"));
 
+    let excluded_baseline =
+        std::env::temp_dir().join(format!("wolfgate_it_baseline_excluded_{nanos}.json"));
+    let excluded_out = Command::new(bin)
+        .args([
+            "baseline",
+            "save",
+            docker.to_str().expect("utf-8 path"),
+            "--output",
+            excluded_baseline.to_str().expect("utf-8 path"),
+            "--exclude",
+            "Dockerfile",
+        ])
+        .output()
+        .expect("run baseline save with exclude");
+    assert_eq!(excluded_out.status.code(), Some(0));
+    let excluded_stdout = String::from_utf8(excluded_out.stdout).expect("valid utf-8 stdout");
+    assert!(excluded_stdout.contains("0 unique finding(s)"));
+
+    let _ = std::fs::remove_file(&excluded_baseline);
     let _ = std::fs::remove_file(&baseline_file);
+}
+
+#[test]
+fn ci_output_flags_and_baseline_fail_fast() {
+    let bin = env!("CARGO_BIN_EXE_wolfgate");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let vuln_gha = root.join("tests/fixtures/vuln_github_actions");
+    let vuln_secrets = root.join("tests/fixtures/vuln_secrets");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let report_file = std::env::temp_dir().join(format!("wolfgate_it_ci_report_{nanos}.json"));
+    let baseline_file = std::env::temp_dir().join(format!("wolfgate_it_ci_base_{nanos}.json"));
+
+    let ci_json = Command::new(bin)
+        .args([
+            "ci",
+            vuln_gha.to_str().expect("utf-8 path"),
+            "--format",
+            "json",
+            "--fail-on",
+            "critical",
+            "--output",
+            report_file.to_str().expect("utf-8 path"),
+        ])
+        .output()
+        .expect("run ci json");
+    assert_eq!(ci_json.status.code(), Some(1));
+    let report: ScanReport =
+        serde_json::from_str(&std::fs::read_to_string(&report_file).expect("read ci report file"))
+            .expect("valid ci json report");
+    assert!(report.findings.iter().any(|f| f.id == "GHA-001"));
+
+    let save_out = Command::new(bin)
+        .args([
+            "baseline",
+            "save",
+            vuln_gha.to_str().expect("utf-8 path"),
+            "--output",
+            baseline_file.to_str().expect("utf-8 path"),
+        ])
+        .output()
+        .expect("run ci baseline save");
+    assert_eq!(save_out.status.code(), Some(0));
+
+    let ci_baselined = Command::new(bin)
+        .args([
+            "ci",
+            vuln_gha.to_str().expect("utf-8 path"),
+            "--baseline",
+            baseline_file.to_str().expect("utf-8 path"),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run baselined ci");
+    assert_eq!(ci_baselined.status.code(), Some(0));
+    let report: ScanReport =
+        serde_json::from_slice(&ci_baselined.stdout).expect("valid baselined ci report");
+    assert!(report.findings.is_empty());
+
+    let missing_baseline =
+        std::env::temp_dir().join(format!("wolfgate_it_missing_base_{nanos}.json"));
+    let failed_scan = Command::new(bin)
+        .args([
+            "scan",
+            vuln_secrets.to_str().expect("utf-8 path"),
+            "--baseline",
+            missing_baseline.to_str().expect("utf-8 path"),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run scan with missing baseline");
+    assert_eq!(failed_scan.status.code(), Some(2));
+    assert!(failed_scan.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&failed_scan.stderr).contains("failed to read baseline"));
+
+    let _ = std::fs::remove_file(&report_file);
+    let _ = std::fs::remove_file(&baseline_file);
+}
+
+#[test]
+fn scan_rule_filters_and_config_ignore_rules() {
+    let bin = env!("CARGO_BIN_EXE_wolfgate");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let api_db = root.join("tests/fixtures/vuln_api_db");
+    let filtered = Command::new(bin)
+        .args([
+            "scan",
+            api_db.to_str().expect("utf-8 path"),
+            "--format",
+            "json",
+            "--category",
+            "db",
+            "--skip-rule",
+            "DB-001",
+        ])
+        .output()
+        .expect("run filtered scan");
+    assert_eq!(filtered.status.code(), Some(1));
+    let report: ScanReport =
+        serde_json::from_slice(&filtered.stdout).expect("valid filtered scan report");
+    assert!(!report.findings.is_empty());
+    assert!(report.findings.iter().all(|f| f.category == "db"));
+    assert!(report.findings.iter().all(|f| f.id != "DB-001"));
+    assert!(report.findings.iter().any(|f| f.id == "DB-003"));
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("wolfgate_it_ignore_rules_{nanos}"));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    std::fs::write(dir.join(".wolfgate.toml"), "ignore_rules = [\"SEC-002\"]\n")
+        .expect("write config");
+    std::fs::write(
+        dir.join("app.conf"),
+        "api_token = \"v99xK2mP7vQ4nR8wL3zB6cF1jH\"\n",
+    )
+    .expect("write secret fixture");
+    let ignored = Command::new(bin)
+        .args([
+            "scan",
+            dir.to_str().expect("utf-8 path"),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run scan with ignore_rules");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(ignored.status.code(), Some(0));
+    let report: ScanReport =
+        serde_json::from_slice(&ignored.stdout).expect("valid ignore_rules report");
+    assert!(report.findings.is_empty());
 }
 
 #[test]
@@ -156,6 +311,47 @@ fn exports_valid_sarif_2_1_0_with_redacted_evidence() {
         .as_array()
         .expect("results array")
         .is_empty());
+}
+
+#[test]
+fn renders_github_annotations_and_markdown_summary() {
+    let bin = env!("CARGO_BIN_EXE_wolfgate");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vuln_api_db");
+
+    let github = Command::new(bin)
+        .args([
+            "scan",
+            fixture.to_str().expect("utf-8 path"),
+            "--format",
+            "github",
+        ])
+        .output()
+        .expect("run wolfgate github format");
+    assert_eq!(github.status.code(), Some(1));
+    let github_out = String::from_utf8(github.stdout).expect("valid utf-8 github output");
+    assert!(github_out
+        .lines()
+        .any(|line| line.starts_with("::error file=")));
+    assert!(github_out
+        .lines()
+        .any(|line| line.starts_with("::warning file=")));
+    assert!(!github_out.contains("FakeFixturePass99"));
+
+    let markdown = Command::new(bin)
+        .args([
+            "scan",
+            fixture.to_str().expect("utf-8 path"),
+            "--format",
+            "markdown",
+        ])
+        .output()
+        .expect("run wolfgate markdown format");
+    assert_eq!(markdown.status.code(), Some(1));
+    let markdown_out = String::from_utf8(markdown.stdout).expect("valid utf-8 markdown output");
+    assert!(markdown_out.contains("## WolfGate Scan Summary"));
+    assert!(markdown_out.contains("| Severity | Rule | Location | Title | Evidence |"));
+    assert!(markdown_out.contains("API-001"));
+    assert!(!markdown_out.contains("FakeFixturePass99"));
 }
 
 #[test]

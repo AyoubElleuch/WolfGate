@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="wolfgate-logo.svg" alt="WolfGate logo" width="160" />
+</p>
+
 # WolfGate
 
 WolfGate is an offline-first security scanner CLI written in Rust, Bash, and YAML. It scans repositories, APIs, databases, containers, dependencies, secrets, and CI/CD workflows without cloud AI API keys or code uploads.

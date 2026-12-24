@@ -33,12 +33,20 @@ const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
     ("API-001", "high", "Insecure HTTP or disabled TLS check"),
     ("API-002", "medium", "Permissive wildcard CORS"),
     ("API-003", "medium", "Disabled rate limit or timeout"),
-    ("AUTH-001", "critical", "Weak JWT config or hardcoded secret"),
+    (
+        "AUTH-001",
+        "critical",
+        "Weak JWT config or hardcoded secret",
+    ),
     ("AUTH-002", "high", "Insecure session cookie flags"),
     ("AUTH-003", "high", "Auth token passed in URL query"),
     ("DB-001", "high", "Database URI missing TLS/SSL"),
     ("DB-002", "critical", "Exposed DB port or default creds"),
-    ("DB-003", "high", "Broad DB grant, disabled RLS, or admin role"),
+    (
+        "DB-003",
+        "high",
+        "Broad DB grant, disabled RLS, or admin role",
+    ),
     ("DB-004", "critical", "String-interpolated SQL query"),
     ("DB-005", "medium", "Disabled DB timeout or pool cap"),
 ];

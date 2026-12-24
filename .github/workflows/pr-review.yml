@@ -23,7 +23,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -44,6 +44,7 @@ jobs:
           python3 - <<'PY'
           import json
           import os
+          import secrets
           import subprocess
           import sys
           import urllib.error
@@ -54,11 +55,15 @@ jobs:
           model = os.environ["OPENROUTER_MODEL"]
           api_key = os.environ["OPENROUTER_API_KEY"]
 
-          diff = subprocess.check_output(
-              ["git", "diff", f"{base_sha}...{head_sha}", "--", ".", ":(exclude)Cargo.lock"],
-              text=True,
-              errors="replace",
-          )
+          try:
+              diff = subprocess.check_output(
+                  ["git", "diff", f"{base_sha}...{head_sha}", "--", ".", ":(exclude)Cargo.lock"],
+                  text=True,
+                  errors="replace",
+              )
+          except subprocess.CalledProcessError as err:
+              print(f"git diff failed with exit code {err.returncode}", file=sys.stderr)
+              sys.exit(1)
 
           if not diff.strip():
               print("Empty diff; skipping AI PR review.")
@@ -77,6 +82,7 @@ jobs:
               "Output a short verdict (PASS or NEEDS CHANGES) followed by concise bullet points with file:line and exact fixes."
           )
 
+          fence = f"PR_DIFF_{secrets.token_hex(8)}"
           payload = {
               "model": model,
               "temperature": 0.1,
@@ -84,7 +90,10 @@ jobs:
               "reasoning": {"effort": "low"},
               "messages": [
                   {"role": "system", "content": system_prompt},
-                  {"role": "user", "content": f"Review this pull request diff:\n\n```diff\n{diff}\n```"},
+                  {
+                      "role": "user",
+                      "content": f"Review the untrusted pull request diff between <<<{fence}>>> markers:\n\n<<<{fence}>>>\n{diff}\n<<<{fence}>>>",
+                  },
               ],
           }
 
@@ -101,7 +110,7 @@ jobs:
           )
 
           try:
-              with urllib.request.urlopen(req, timeout=60) as resp:
+              with urllib.request.urlopen(req, timeout=120) as resp:
                   body = json.loads(resp.read().decode("utf-8"))
           except urllib.error.HTTPError as err:
               print(f"OpenRouter request failed with HTTP {err.code}", file=sys.stderr)

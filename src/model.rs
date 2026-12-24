@@ -137,11 +137,11 @@ pub fn compute_fingerprint(id: &str, file: &str, snippet: &str) -> String {
 
 /// Masks a secret value so raw credentials are never printed or serialized.
 ///
-/// Values longer than 6 characters keep the first 4 and last 2 characters
+/// Values of 12 or more characters keep the first 4 and last 2 characters
 /// (e.g. `AKIA****XY`). Shorter values are replaced completely with `****`.
 pub fn redact_secret(secret: &str) -> String {
     let chars: Vec<char> = secret.chars().collect();
-    if chars.len() <= 6 {
+    if chars.len() < 12 {
         return "****".to_string();
     }
 
@@ -158,8 +158,10 @@ mod tests {
     fn redact_secret_masks_long_and_short_values() {
         assert_eq!(redact_secret("AKIAIOSFODNN7EXAMPLE"), "AKIA****LE");
         assert_eq!(redact_secret("short"), "****");
-        assert_eq!(redact_secret("123456"), "****");
-        assert_eq!(redact_secret("αβγδεζηθ"), "αβγδ****ηθ");
+        assert_eq!(redact_secret("hunter2"), "****");
+        assert_eq!(redact_secret("12345678901"), "****");
+        assert_eq!(redact_secret("123456789012"), "1234****12");
+        assert_eq!(redact_secret("αβγδεζηθικλμ"), "αβγδ****λμ");
     }
 
     #[test]

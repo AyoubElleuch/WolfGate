@@ -155,6 +155,21 @@ fn sanitize_code_match(rule_id: &str, matched: &str) -> (String, usize) {
         };
         return (evidence, sink_offset);
     }
+    if rule_id == "CODE-002" {
+        let candidate = trimmed.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '_');
+        let candidate_offset = trim_offset + trimmed.len() - candidate.len();
+        if candidate
+            .to_ascii_lowercase()
+            .strip_prefix("exec")
+            .is_some_and(|rest| rest.trim_start().starts_with('('))
+        {
+            let evidence = match candidate.find('(') {
+                Some(paren) => candidate[..=paren].to_string(),
+                None => candidate.to_string(),
+            };
+            return (evidence, candidate_offset);
+        }
+    }
     if rule_id == "CODE-004" {
         let token = trimmed.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '_');
         let token_offset = trim_offset + trimmed.len() - token.len();
@@ -192,15 +207,21 @@ fn should_skip_match(
             before.ends_with('.') || before.ends_with("->") || before.ends_with("::")
         }
         "CODE-002" => {
-            let candidate = matched
-                .trim_start()
-                .trim_start_matches(|c: char| !c.is_alphanumeric() && c != '_')
-                .to_ascii_lowercase();
+            let sink = matched.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '_');
+            let sink_offset = matched.len() - sink.len();
+            let candidate = sink.to_ascii_lowercase();
             let is_exec_call = candidate
                 .strip_prefix("exec")
                 .is_some_and(|rest| rest.trim_start().starts_with('('));
-            if is_exec_call && ext != "py" {
-                return true;
+            if is_exec_call {
+                if ext != "py" {
+                    return true;
+                }
+                let exec_start = match_start + sink_offset;
+                let before = code_line[..exec_start].trim_end();
+                if before.ends_with('.') || before.ends_with("->") || before.ends_with("::") {
+                    return true;
+                }
             }
             let is_eval_call = candidate
                 .strip_prefix("eval")
@@ -361,10 +382,16 @@ mod tests {
             "el.innerHTML = userInput;\n",       // wolfgate:ignore CODE-003
             "el.innerHTML = `hello ${name}`;\n", // wolfgate:ignore CODE-003
             "const cipher = crypto.createCipher(\"aes-128-cbc\", key);\n", // wolfgate:ignore CODE-004
-            "Cipher.getInstance(\"AES/ECB/PKCS5Padding\");\n", // wolfgate:ignore CODE-004
-            "const mode = \"RC4\";\n",                         // wolfgate:ignore CODE-004
-            "const legacy = \"DES\";\n",                       // wolfgate:ignore CODE-004
-            "// eval(commented);\n",                           // wolfgate:ignore CODE-002
+            "crypto.createCipheriv('aes-128-ecb', key, null);\n", // wolfgate:ignore CODE-004
+            "Cipher.getInstance(\"AES/ECB/PKCS5Padding\");\n",    // wolfgate:ignore CODE-004
+            "Cipher.getInstance(\"DES/CBC/PKCS5Padding\");\n",    // wolfgate:ignore CODE-004
+            "Cipher.getInstance(\"DESede/CBC/PKCS5Padding\");\n", // wolfgate:ignore CODE-004
+            "crypto.createCipheriv('des-cbc', key, iv);\n",       // wolfgate:ignore CODE-004
+            "CryptoJS.DES.encrypt(message, key);\n",              // wolfgate:ignore CODE-004
+            "Cipher.getInstance(\"des/cbc/pkcs5padding\");\n",    // wolfgate:ignore CODE-004
+            "const mode = \"RC4\";\n",                            // wolfgate:ignore CODE-004
+            "const legacy = \"DES\";\n",                          // wolfgate:ignore CODE-004
+            "// eval(commented);\n",                              // wolfgate:ignore CODE-002
             "const x = model.eval(input);\n",
             "const clean = DOMPurify.sanitize(input); el.innerHTML = clean;\n",
             "yaml.load(data, Loader=SafeLoader);\n",
@@ -374,7 +401,7 @@ mod tests {
         assert_eq!(count("CODE-001"), 1);
         assert_eq!(count("CODE-002"), 1);
         assert_eq!(count("CODE-003"), 2);
-        assert_eq!(count("CODE-004"), 4);
+        assert_eq!(count("CODE-004"), 10);
         assert!(findings
             .iter()
             .filter(|f| f.id == "CODE-003" || f.id == "CODE-004")
@@ -383,13 +410,14 @@ mod tests {
         let py = concat!(
             "os.system(user_input)\n", // wolfgate:ignore CODE-001
             "exec(user_code)\n",       // wolfgate:ignore CODE-001
+            "if ok:exec(user_code)\n", // wolfgate:ignore CODE-001
             "# eval(commented)\n",     // wolfgate:ignore CODE-002
             "yaml.load(data)\n",       // wolfgate:ignore CODE-002
             "pickle.loads(payload)\n", // wolfgate:ignore CODE-002
         );
         let py_findings = scanner.scan_file(Path::new("app/worker.py"), py);
         assert_eq!(py_findings.iter().filter(|f| f.id == "CODE-001").count(), 1);
-        assert_eq!(py_findings.iter().filter(|f| f.id == "CODE-002").count(), 3);
+        assert_eq!(py_findings.iter().filter(|f| f.id == "CODE-002").count(), 4);
 
         let fake_token = format!("{}{}", "ghp_", "1234567890abcdef1234567890abcdef1234");
         let sink = "subprocess.run(";
@@ -422,6 +450,29 @@ mod tests {
         assert!(leading_code1.iter().all(|f| f.evidence == "exec(")); // wolfgate:ignore CODE-001
         assert_eq!(leading_code1[0].location.column, Some(5));
         assert_eq!(leading_code1[1].location.column, Some(2));
+
+        let py_leading = ";exec(user_code)\n"; // wolfgate:ignore CODE-001 CODE-002
+        let py_leading_findings = scanner.scan_file(Path::new("app/runner.py"), py_leading);
+        let leading_code2: Vec<_> = py_leading_findings
+            .iter()
+            .filter(|f| f.id == "CODE-002")
+            .collect();
+        assert_eq!(leading_code2.len(), 1);
+        assert_eq!(leading_code2[0].evidence, "exec("); // wolfgate:ignore CODE-001
+        assert_eq!(leading_code2[0].location.column, Some(2));
+
+        let fake_secret = format!("{}{}", "SECRET", "TOKEN123");
+        let cipher_name = ["D", "ES"].concat();
+        let quoted =
+            format!("const key = \"Authorization: Bearer {fake_secret} {cipher_name}\";\n");
+        let quoted_findings = scanner.scan_file(Path::new("src/client.ts"), &quoted);
+        let quoted_code4: Vec<_> = quoted_findings
+            .iter()
+            .filter(|f| f.id == "CODE-004")
+            .collect();
+        assert_eq!(quoted_code4.len(), 1);
+        assert_eq!(quoted_code4[0].evidence, "DES"); // wolfgate:ignore CODE-004
+        assert!(!quoted_code4[0].evidence.contains(&fake_secret));
 
         let cases = [
             ("main.go", "exec.Command(\"sh\", \"-c\", cmd)\n"), // wolfgate:ignore CODE-001
@@ -461,6 +512,9 @@ mod tests {
             "const ecb_mode = 1;\n",
             "const rc4_value = 1;\n",
             "const des_key = 1;\n",
+            "const des = 1;\n",
+            "const m = pattern.exec(input);\n",
+            "db.exec(query);\n",
             "$pdo->exec($sql);\n",
             "Foo::exec($x);\n",
             "$pdo -> exec($sql);\n",
@@ -472,6 +526,11 @@ mod tests {
             "el.innerHTML = `static`;\n",   // wolfgate:ignore CODE-003
         );
         assert!(scanner.scan_file(Path::new("src/client.ts"), js).is_empty());
+
+        let py_method = "db.exec(query)\n";
+        assert!(scanner
+            .scan_file(Path::new("app/db.py"), py_method)
+            .is_empty());
 
         let dompurify_import = concat!(
             "import DOMPurify from 'dompurify';\n",

@@ -703,6 +703,7 @@ app.delete(\"/api/users/:id\", deleteUser);
 app.get(\"/admin/audit\", listAuditLogs);
 app.post(\"/api/login-history\", recordLogin);
 app.post(\"/api/orders\", requireAuth, createOrder);
+app.get(\"/\", homeHandler);
 ";
         let js_findings = scanner.scan_file(Path::new("src/routes.ts"), js_routes);
         let auth4: Vec<_> = js_findings.iter().filter(|f| f.id == "AUTH-004").collect();
@@ -798,6 +799,15 @@ export async function GET() {
 ";
         assert!(scanner
             .scan_file(Path::new("app/api/health/route.ts"), public_next)
+            .is_empty());
+
+        let root_get = "\
+export async function GET() {
+  return Response.json({ ok: true });
+}
+";
+        assert!(scanner
+            .scan_file(Path::new("app/route.ts"), root_get)
             .is_empty());
 
         let root_next = "\

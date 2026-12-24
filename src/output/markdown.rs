@@ -64,10 +64,17 @@ fn format_location(finding: &Finding) -> String {
 fn escape_cell(value: &str) -> String {
     let collapsed = value.split_whitespace().collect::<Vec<_>>().join(" ");
     collapsed
+        .replace('\\', "\\\\")
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('|', "&#124;")
+        .replace('`', "\\`")
+        .replace('*', "\\*")
+        .replace('_', "\\_")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+        .replace('@', "&#64;")
 }
 
 #[cfg(test)]
@@ -102,6 +109,11 @@ mod tests {
             "| High | API-001 | src/client.ts:7:3 | Plain HTTP: endpoint &#124; check | &lt;script&gt;x&lt;/script&gt; &#124; piped &#124; |"
         ));
         assert!(!rendered.contains("<script>"));
+        assert_eq!(
+            escape_cell("`code` *x* [a](b) @team"),
+            "\\`code\\` \\*x\\* \\[a\\](b) &#64;team"
+        );
+        assert_eq!(escape_cell("a_b\\c"), "a\\_b\\\\c");
 
         let empty = format_report(&ScanReport::new(".", Vec::new()));
         assert!(empty.contains("No security findings detected."));

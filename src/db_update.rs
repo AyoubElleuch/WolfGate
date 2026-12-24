@@ -440,6 +440,9 @@ mod tests {
 
     #[test]
     fn ingests_json_and_zip_feeds_offline_and_loads_in_dep_scanner() {
+        assert!(OSV_ECOSYSTEMS
+            .iter()
+            .any(|(ecosystem, file)| *ecosystem == "Go" && *file == "go.json"));
         let dir = temp_cache_dir("db_ingest");
         let feed_json = br#"[{
             "id": "GHSA-custom-1",
@@ -520,13 +523,6 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn includes_go_in_osv_ecosystems() {
-        assert!(OSV_ECOSYSTEMS
-            .iter()
-            .any(|(ecosystem, file)| *ecosystem == "Go" && *file == "go.json"));
     }
 
     #[test]

@@ -12,7 +12,7 @@
   title: Unsafe eval or deserialization
   description: Code uses dynamic evaluation or an unsafe deserialization loader on untrusted data.
   remediation: Remove dynamic evaluation and use safe parsers such as SafeLoader, JSON, or typed data formats.
-  pattern: '(?i)\beval\s*\(|\bexec\s*\(|\bnew\s+function\s*\(|\byaml\.(?:load|unsafe_load)\s*\(|\b(?:pickle|marshal|dill)\.loads?\s*\(|\b(?:unserialize|psych\.(?:load|unsafe_load))\s*\(|\bobjectinputstream\s*\(|\bbinaryformatter\b'
+  pattern: '(?i)\beval\s*\(|(?:^|[^.\w])exec\s*\(|\bnew\s+function\s*\(|\byaml\.(?:load|unsafe_load)\s*\(|\b(?:pickle|marshal|dill)\.loads?\s*\(|\b(?:unserialize|psych\.(?:load|unsafe_load))\s*\(|\bobjectinputstream\s*\(|\bbinaryformatter\b'
 
 - id: CODE-003
   category: code
@@ -28,4 +28,4 @@
   title: Broken or deprecated cipher
   description: Code uses ECB mode, RC4, DES, or the deprecated createCipher API.
   remediation: Use authenticated encryption such as AES-GCM with a random nonce and a modern cipher library.
-  pattern: '(?i)\bcreatecipher\s*\(|\bMODE_(?:ecb|rc4|des)\b|(?:^|[^A-Za-z0-9_])(?:ecb|rc4|arc4|3des|desede|des)\b'
+  pattern: '(?i:\bcreatecipher\s*\(|\bMODE_(?:ecb|rc4|des)\b|\b(?:aes|des|cipher)(?:[-_]?(?:128|192|256))?[/_.-](?:ecb|rc4|arc4|3des|desede|des)\b|\b(?:desede|3des|des)[-_/](?:cbc|ecb|cfb|ofb|ctr|gcm)\b)|\bDES\.new\s*\(|\b(?:ECB|RC4|ARC4|3DES|DESede|DES)\b'

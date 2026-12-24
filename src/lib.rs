@@ -1,6 +1,7 @@
 pub mod baseline;
 pub mod cli;
 pub mod config;
+pub mod db_update;
 pub mod model;
 pub mod output;
 pub mod scanners;

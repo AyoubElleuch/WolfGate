@@ -2,6 +2,7 @@
 
 use crate::baseline::Baseline;
 use crate::config::{starter_config, Config, CONFIG_FILE_NAME};
+use crate::db_update;
 use crate::model::{ScanReport, Severity};
 use crate::output;
 use crate::scanners::api::ApiScanner;
@@ -208,18 +209,21 @@ fn ensure_path_exists(path: &Path) -> bool {
     false
 }
 
-fn build_scanners(config: &Config) -> Vec<Box<dyn Scanner>> {
-    let dep_scanner = match &config.osv_cache_dir {
-        Some(dir) => DepScanner::from_cache_dir(dir),
-        None => DepScanner::default(),
-    };
+fn resolve_osv_cache_dir(config: &Config) -> PathBuf {
+    config
+        .osv_cache_dir
+        .clone()
+        .unwrap_or_else(db_update::default_cache_dir)
+}
+
+fn build_scanners(cache_dir: &Path) -> Vec<Box<dyn Scanner>> {
     vec![
         Box::new(SecretScanner::new()),
         Box::new(DockerScanner::new()),
         Box::new(ApiScanner::new()),
         Box::new(DbScanner::new()),
         Box::new(CicdScanner::new()),
-        Box::new(dep_scanner),
+        Box::new(DepScanner::from_cache_dir(cache_dir)),
     ]
 }
 
@@ -229,11 +233,8 @@ pub fn run(cli: Cli) -> u8 {
         Command::Scan(args) => run_scan(args),
         Command::Ci(args) => run_ci(args),
         Command::Db {
-            command: DbCommand::Update { .. },
-        } => {
-            eprintln!("wolfgate: advisory database updates are planned for Phase 3.");
-            EXIT_CLEAN
-        }
+            command: DbCommand::Update { feed },
+        } => run_db_update(feed.as_deref()),
         Command::Baseline {
             command: BaselineCommand::Save { path, output },
         } => run_baseline_save(&path, &output),
@@ -255,10 +256,20 @@ fn run_scan(args: ScanArgs) -> u8 {
     }
 
     let config = Config::load(&args.path);
+    let cache_dir = resolve_osv_cache_dir(&config);
+    if args.update_db {
+        if let Err(err) = db_update::update_cache(&cache_dir, None) {
+            eprintln!("wolfgate error: {err}");
+            return EXIT_ERROR;
+        }
+    } else {
+        db_update::warn_if_stale(&cache_dir);
+    }
+
     let mut excludes = config.exclude.clone();
     excludes.extend(args.exclude);
 
-    let scanners = build_scanners(&config);
+    let scanners = build_scanners(&cache_dir);
     let mut findings = run_scanners_with_excludes(&args.path, &scanners, &excludes);
     if let Some(baseline_path) = &args.baseline {
         match Baseline::load(baseline_path) {
@@ -317,13 +328,34 @@ fn run_ci(args: CiArgs) -> u8 {
     exit_code_for_report(&report, Severity::High)
 }
 
+fn run_db_update(feed: Option<&str>) -> u8 {
+    let config = Config::load(Path::new("."));
+    let cache_dir = resolve_osv_cache_dir(&config);
+    match db_update::update_cache(&cache_dir, feed) {
+        Ok(meta) => {
+            println!(
+                "Updated OSV advisory cache in {} ({} advisories from {} source(s))",
+                cache_dir.display(),
+                meta.advisory_count,
+                meta.sources.len()
+            );
+            EXIT_CLEAN
+        }
+        Err(err) => {
+            eprintln!("wolfgate error: {err}");
+            EXIT_ERROR
+        }
+    }
+}
+
 fn run_baseline_save(path: &Path, output: &Path) -> u8 {
     if !ensure_path_exists(path) {
         return EXIT_ERROR;
     }
 
     let config = Config::load(path);
-    let scanners = build_scanners(&config);
+    let cache_dir = resolve_osv_cache_dir(&config);
+    let scanners = build_scanners(&cache_dir);
     let findings = run_scanners_with_excludes(path, &scanners, &config.exclude);
     let baseline = Baseline::from_findings(&findings);
 

@@ -10,7 +10,7 @@ WolfGate is an offline-first security scanner CLI written in Rust, Bash, and YAM
 
 - **Secrets:** Known key prefixes, high-entropy strings, and private key headers. Output always masks secret values (e.g. `AKIA****XY`).
 - **Docker and `.env`:** Root `USER`, `:latest` base images, `ADD` URLs, and committed `.env` files with values.
-- **API and session security:** Plain `http://` endpoints, disabled TLS checks, permissive CORS, missing rate limits or timeouts, weak JWT settings, missing cookie flags (`HttpOnly`, `Secure`, `SameSite`), and tokens in URLs or logs.
+- **API and session security:** Plain `http://` endpoints, disabled TLS checks, permissive CORS, missing rate limits or timeouts, weak JWT settings, missing cookie flags (`HttpOnly`, `Secure`, `SameSite`), tokens in URLs or logs, and unguarded Express, FastAPI, Flask, and Next.js App Router routes.
 - **Database configs and SQL:** Missing TLS (`sslmode=require`), publicly bound ports, default credentials, broad grants or missing RLS, string-interpolated SQL, and missing query timeouts or pool caps.
 - **Dependencies:** Offline lockfile checks (`Cargo.lock`, `package-lock.json`, `requirements.txt`) against a local OSV JSON cache.
 - **GitHub Actions CI/CD:** Attack-path chains (`pull_request_target`), untrusted `${{ github.event.* }}` interpolation in `run:` blocks, unpinned actions, broad `permissions:`, `curl | bash`, and inline secret echoes.

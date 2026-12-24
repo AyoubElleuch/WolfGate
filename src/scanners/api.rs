@@ -38,14 +38,19 @@ struct CompiledApiRule {
 
 /// Scans application code and config files for API and token/session security issues.
 ///
-/// Route auth-guard checks (`AUTH-004`) use line-window heuristics for Express/Fastify/Hono/Koa
-/// and FastAPI/Flask 2+ HTTP-method decorators (`@app.get`, `@router.post`, etc.); router-level
-/// `.use()` / `APIRouter(dependencies=...)` guards in the same file suppress per-route findings.
+/// Route auth-guard checks (`AUTH-004`) use line-window heuristics for Express/Fastify/Hono/Koa,
+/// FastAPI/Flask 2+ HTTP-method decorators (`@app.get`, `@router.post`, etc.), Flask
+/// `@app.route(..., methods=[...])`, and Next.js App Router `route.{ts,js}` exported handlers.
+/// Router-level `.use()` / `APIRouter(dependencies=...)` guards in the same file suppress
+/// per-route findings.
 pub struct ApiScanner {
     rules: Vec<CompiledApiRule>,
     plain_http_regex: Regex,
     express_route_regex: Regex,
     py_route_regex: Regex,
+    flask_route_regex: Regex,
+    flask_methods_regex: Regex,
+    nextjs_handler_regex: Regex,
     auth_guard_regex: Regex,
     file_guard_regex: Regex,
 }
@@ -87,6 +92,16 @@ impl ApiScanner {
         let py_route_regex =
             Regex::new(r#"(?i)@\s*(?:app|router|bp|blueprint)\.(get|post|put|patch|delete)\s*\(\s*["']([^"']+)["']"#)
                 .expect("python route regex must be valid");
+        let flask_route_regex = Regex::new(
+            r#"(?i)@\s*(?:app|router|bp|blueprint)\.route\s*\(\s*["']([^"']+)["']([^)]*)\)"#,
+        )
+        .expect("flask route regex must be valid");
+        let flask_methods_regex = Regex::new(r#"(?i)methods\s*=\s*[\[(]([^\]\)]*)[\])]"#)
+            .expect("flask methods regex must be valid");
+        let nextjs_handler_regex = Regex::new(
+            r"(?i)\bexport\s+(?:(?:async\s+)?function\s+|(?:const|let|var)\s+)(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b",
+        )
+        .expect("nextjs handler regex must be valid");
         let auth_guard_regex = Regex::new(
             r"(?i)(?:\b(?:require_?auth|authenticate(?:d)?|auth_?middleware|auth_?guard|with_?auth|check_?auth|is_?authenticated|verify_?token|verify_?jwt|jwt_?required|jwt_?auth|login_?required|permission_?required|requires_?auth|requires_?role|get_?server_?session|get_?session|get_?current_?user|current_?user|get_?user|require_?user|require_?admin|require_?role|check_?role|protect|auth_?required|validate_?token|session_?auth|api_?key_?auth|authorization|x-api-key)\b|Security\s*\(|Depends\s*\([^)]*(?:auth|user|token|session|perm)|\bauth\s*\(\s*\))",
         )
@@ -101,6 +116,9 @@ impl ApiScanner {
             plain_http_regex,
             express_route_regex,
             py_route_regex,
+            flask_route_regex,
+            flask_methods_regex,
+            nextjs_handler_regex,
             auth_guard_regex,
             file_guard_regex,
         }
@@ -230,25 +248,52 @@ impl ApiScanner {
             return;
         }
 
-        let route_regex = if is_py {
-            &self.py_route_regex
-        } else {
-            &self.express_route_regex
-        };
-
         for (idx, line) in lines.iter().enumerate() {
             if is_comment_line(line, is_py) {
                 continue;
             }
-            let Some(caps) = route_regex.captures(line) else {
+            let (methods, route_path, match_start) = if is_py {
+                if let Some(caps) = self.py_route_regex.captures(line) {
+                    let Some(full) = caps.get(0) else {
+                        continue;
+                    };
+                    let method = caps
+                        .get(1)
+                        .map(|m| m.as_str())
+                        .unwrap_or("")
+                        .to_ascii_uppercase();
+                    let path = caps.get(2).map(|m| m.as_str()).unwrap_or("").to_string();
+                    (vec![method], path, full.start())
+                } else if let Some(caps) = self.flask_route_regex.captures(line) {
+                    let Some(full) = caps.get(0) else {
+                        continue;
+                    };
+                    let path = caps.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
+                    let rest = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                    let methods = parse_flask_methods(rest, &self.flask_methods_regex);
+                    (methods, path, full.start())
+                } else {
+                    continue;
+                }
+            } else if let Some(caps) = self.express_route_regex.captures(line) {
+                let Some(full) = caps.get(0) else {
+                    continue;
+                };
+                let method = caps
+                    .get(1)
+                    .map(|m| m.as_str())
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+                let path = caps.get(2).map(|m| m.as_str()).unwrap_or("").to_string();
+                (vec![method], path, full.start())
+            } else {
                 continue;
             };
-            let Some(full_match) = caps.get(0) else {
-                continue;
-            };
-            let method = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            let route_path = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-            if !route_needs_auth(method, route_path) {
+
+            if !methods
+                .iter()
+                .any(|method| route_needs_auth(method, &route_path))
+            {
                 continue;
             }
 
@@ -276,7 +321,13 @@ impl ApiScanner {
                 while e < limit {
                     let next_line = lines[e];
                     let trimmed = next_line.trim_start();
-                    if route_regex.is_match(next_line) {
+                    let next_is_route = if is_py {
+                        self.py_route_regex.is_match(next_line)
+                            || self.flask_route_regex.is_match(next_line)
+                    } else {
+                        self.express_route_regex.is_match(next_line)
+                    };
+                    if next_is_route {
                         break;
                     }
                     if is_py {
@@ -307,30 +358,160 @@ impl ApiScanner {
                 continue;
             }
 
-            let evidence = line.trim().to_string();
-            let fingerprint = compute_fingerprint("AUTH-004", file_str, &evidence);
-            findings.push(Finding {
-                id: "AUTH-004".to_string(),
-                fingerprint,
-                category: "auth".to_string(),
-                severity: Severity::High,
-                title: "API route missing authentication guard".to_string(),
-                description: format!(
-                    "Route `{}` ({}) has no visible authentication middleware, decorator, or session check.",
-                    route_path,
-                    method.to_ascii_uppercase()
-                ),
-                remediation: String::from(
-                    "Attach an authentication guard/middleware or verify the caller's session or token before handling the request.",
-                ),
-                evidence,
-                location: Location {
-                    file: file_str.to_string(),
-                    line: Some(idx + 1),
-                    column: Some(full_match.start() + 1),
-                },
-            });
+            let method_label = methods.join(", ");
+            push_route_finding(
+                findings,
+                file_str,
+                idx + 1,
+                match_start + 1,
+                &route_path,
+                &method_label,
+                line.trim(),
+            );
         }
+
+        if let Some(route_path) = nextjs_route_path(file_str) {
+            self.scan_nextjs_route_handlers(file_str, &lines, &route_path, findings);
+        }
+    }
+
+    fn scan_nextjs_route_handlers(
+        &self,
+        file_str: &str,
+        lines: &[&str],
+        route_path: &str,
+        findings: &mut Vec<Finding>,
+    ) {
+        for (idx, line) in lines.iter().enumerate() {
+            if is_comment_line(line, false) {
+                continue;
+            }
+            let Some(caps) = self.nextjs_handler_regex.captures(line) else {
+                continue;
+            };
+            let Some(full) = caps.get(0) else {
+                continue;
+            };
+            let method = caps
+                .get(1)
+                .map(|m| m.as_str())
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            if !route_needs_auth(&method, route_path) {
+                continue;
+            }
+
+            let limit = (idx + 20).min(lines.len());
+            let mut end = idx + 1;
+            while end < limit {
+                if self.nextjs_handler_regex.is_match(lines[end]) {
+                    break;
+                }
+                end += 1;
+            }
+            let window: String = lines[idx..end]
+                .iter()
+                .filter(|l| !is_comment_line(l, false))
+                .copied()
+                .collect::<Vec<&str>>()
+                .join("\n");
+            if self.auth_guard_regex.is_match(&window) {
+                continue;
+            }
+
+            push_route_finding(
+                findings,
+                file_str,
+                idx + 1,
+                full.start() + 1,
+                route_path,
+                &method,
+                line.trim(),
+            );
+        }
+    }
+}
+
+fn push_route_finding(
+    findings: &mut Vec<Finding>,
+    file_str: &str,
+    line: usize,
+    column: usize,
+    route_path: &str,
+    method_label: &str,
+    evidence: &str,
+) {
+    let fingerprint = compute_fingerprint("AUTH-004", file_str, evidence);
+    findings.push(Finding {
+        id: "AUTH-004".to_string(),
+        fingerprint,
+        category: "auth".to_string(),
+        severity: Severity::High,
+        title: "API route missing authentication guard".to_string(),
+        description: format!(
+            "Route `{}` ({}) has no visible authentication middleware, decorator, or session check.",
+            route_path, method_label
+        ),
+        remediation: String::from(
+            "Attach an authentication guard/middleware or verify the caller's session or token before handling the request.",
+        ),
+        evidence: evidence.to_string(),
+        location: Location {
+            file: file_str.to_string(),
+            line: Some(line),
+            column: Some(column),
+        },
+    });
+}
+
+fn parse_flask_methods(rest: &str, methods_regex: &Regex) -> Vec<String> {
+    let mut methods: Vec<String> = methods_regex
+        .captures(rest)
+        .and_then(|caps| caps.get(1))
+        .map(|m| {
+            m.as_str()
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .filter(|token| !token.is_empty())
+                .map(str::to_ascii_uppercase)
+                .filter(|token| {
+                    matches!(
+                        token.as_str(),
+                        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if methods.is_empty() {
+        methods.push("GET".to_string());
+    }
+    methods
+}
+
+fn nextjs_route_path(file_str: &str) -> Option<String> {
+    let normalized = file_str.replace('\\', "/");
+    let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    let (file_name, parent_segments) = segments.split_last()?;
+    if !matches!(
+        file_name.to_ascii_lowercase().as_str(),
+        "route.ts" | "route.tsx" | "route.js" | "route.jsx"
+    ) {
+        return None;
+    }
+    let app_idx = parent_segments
+        .iter()
+        .rposition(|segment| segment.eq_ignore_ascii_case("app"))?;
+    let mut route_segments = Vec::new();
+    for segment in &parent_segments[app_idx + 1..] {
+        if segment.starts_with('(') && segment.ends_with(')') {
+            continue;
+        }
+        route_segments.push(*segment);
+    }
+    if route_segments.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(format!("/{}", route_segments.join("/")))
     }
 }
 
@@ -348,10 +529,6 @@ fn is_comment_line(line: &str, is_py: bool) -> bool {
 
 fn route_needs_auth(method: &str, route_path: &str) -> bool {
     let lower_path = route_path.to_ascii_lowercase();
-    if lower_path == "/" {
-        return false;
-    }
-
     let segments: Vec<&str> = lower_path.split('/').filter(|s| !s.is_empty()).collect();
 
     const PUBLIC_SEGMENTS: &[&str] = &[
@@ -556,5 +733,84 @@ router.delete(\"/api/users/:id\", deleteUser);
         assert!(scanner
             .scan_file(Path::new("src/admin.ts"), router_guarded)
             .is_empty());
+    }
+
+    #[test]
+    fn flags_flask_route_decorators_and_nextjs_app_handlers() {
+        let scanner = ApiScanner::new();
+        let flask_routes = "\
+@app.route(\"/health\", methods=[\"GET\"])
+def health():
+    return \"ok\"
+
+@app.route(\"/api/items\", methods=[\"POST\"])
+def create_item():
+    return \"ok\"
+
+@login_required
+@app.route(\"/api/items/<id>\", methods=[\"DELETE\"])
+def delete_item(id):
+    return id
+
+@app.route(\"/admin/users\", methods=[\"GET\", \"POST\"])
+def admin_users():
+    return \"ok\"
+";
+        let flask_findings = scanner.scan_file(Path::new("app/views.py"), flask_routes);
+        let flask_auth4: Vec<_> = flask_findings
+            .iter()
+            .filter(|f| f.id == "AUTH-004")
+            .collect();
+        assert_eq!(flask_auth4.len(), 2);
+        assert_eq!(flask_auth4[0].location.line, Some(5));
+        assert_eq!(flask_auth4[1].location.line, Some(14));
+        assert!(flask_auth4[1].description.contains("(GET, POST)"));
+
+        let next_routes = "\
+export async function POST(request: Request) {
+  return Response.json({ ok: true });
+}
+
+export async function GET() {
+  const session = await getServerSession();
+  return Response.json(session);
+}
+
+export const DELETE = async () => {
+  return new Response(null, { status: 204 });
+};
+";
+        let next_findings = scanner.scan_file(Path::new("app/api/users/route.ts"), next_routes);
+        let next_auth4: Vec<_> = next_findings
+            .iter()
+            .filter(|f| f.id == "AUTH-004")
+            .collect();
+        assert_eq!(next_auth4.len(), 2);
+        assert_eq!(next_auth4[0].location.line, Some(1));
+        assert!(next_auth4[0].description.contains("(POST)"));
+        assert_eq!(next_auth4[1].location.line, Some(10));
+        assert!(next_auth4[1].description.contains("(DELETE)"));
+
+        let public_next = "\
+export async function GET() {
+  return Response.json({ ok: true });
+}
+";
+        assert!(scanner
+            .scan_file(Path::new("app/api/health/route.ts"), public_next)
+            .is_empty());
+
+        let root_next = "\
+export async function POST(request: Request) {
+  return new Response(null, { status: 204 });
+}
+";
+        let root_findings = scanner.scan_file(Path::new("app/route.ts"), root_next);
+        let root_auth4: Vec<_> = root_findings
+            .iter()
+            .filter(|f| f.id == "AUTH-004")
+            .collect();
+        assert_eq!(root_auth4.len(), 1);
+        assert_eq!(root_auth4[0].location.line, Some(1));
     }
 }

@@ -1,7 +1,7 @@
 //! Command-line interface definitions and exit code handling.
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
 use crate::model::{ScanReport, Severity};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
 
 /// Exit code when no findings meet or exceed `--fail-on`.
@@ -194,8 +194,8 @@ pub fn run(cli: Cli) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use crate::model::{compute_fingerprint, Finding, Location};
     use super::*;
+    use crate::model::{compute_fingerprint, Finding, Location};
 
     #[test]
     fn parses_scan_defaults_and_flags() {

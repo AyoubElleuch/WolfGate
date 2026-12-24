@@ -127,3 +127,33 @@ fn baseline_save_and_diff_reports_only_new_findings() {
 
     let _ = std::fs::remove_file(&baseline_file);
 }
+
+#[test]
+fn exports_valid_sarif_2_1_0_with_redacted_evidence() {
+    let bin = env!("CARGO_BIN_EXE_wolfgate");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vuln_api_db");
+    let output = Command::new(bin)
+        .args([
+            "scan",
+            fixture.to_str().expect("utf-8 path"),
+            "--format",
+            "sarif",
+        ])
+        .output()
+        .expect("run wolfgate sarif");
+
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).expect("valid utf-8 sarif");
+    assert!(!stdout.contains("FakeFixturePass99"));
+
+    let sarif: serde_json::Value = serde_json::from_str(&stdout).expect("valid sarif json");
+    assert_eq!(sarif["version"], "2.1.0");
+    assert!(!sarif["runs"][0]["tool"]["driver"]["rules"]
+        .as_array()
+        .expect("rules array")
+        .is_empty());
+    assert!(!sarif["runs"][0]["results"]
+        .as_array()
+        .expect("results array")
+        .is_empty());
+}

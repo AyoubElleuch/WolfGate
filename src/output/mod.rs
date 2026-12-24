@@ -18,6 +18,8 @@ pub fn render_report(
         OutputFormat::Json => {
             json::format_report(report).map_err(|err| format!("failed to format JSON: {err}"))
         }
-        OutputFormat::Sarif => Err("SARIF output is not implemented yet".to_string()),
+        OutputFormat::Sarif => {
+            sarif::format_report(report).map_err(|err| format!("failed to format SARIF: {err}"))
+        }
     }
 }

@@ -160,6 +160,7 @@ fn parse_permissions(map: &Mapping, lines: &[&str], search_from: usize) -> Optio
     let line = find_key_line(lines, "permissions", search_from).unwrap_or(search_from + 1);
 
     let scope = match val {
+        Value::Null => PermissionScope::Scoped(BTreeMap::new()),
         Value::String(s) if s.eq_ignore_ascii_case("read-all") => PermissionScope::ReadAll,
         Value::String(s) if s.eq_ignore_ascii_case("write-all") => PermissionScope::WriteAll,
         Value::Mapping(inner) => {
@@ -390,6 +391,13 @@ jobs:
             Some(&PermissionScope::WriteAll)
         );
         assert_eq!(wf.jobs[0].steps[0].run_line, Some(7));
+
+        let bare_perms = "on: push\npermissions:\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo test\n";
+        let wf_bare = parse_workflow(".github/workflows/bare.yml", bare_perms).expect("parse bare");
+        assert_eq!(
+            wf_bare.permissions.as_ref().map(|p| &p.scope),
+            Some(&PermissionScope::Scoped(BTreeMap::new()))
+        );
     }
 
     #[test]

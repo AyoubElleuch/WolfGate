@@ -148,6 +148,31 @@ fn check_permissions(workflow: &Workflow, rule: &CicdRule, out: &mut Vec<Finding
     }
 }
 
+fn url_userinfo_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(https?://)([^/\s?#|]+)@").expect("url userinfo regex must be valid")
+    })
+}
+
+fn url_query_secret_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)([?&](?:token|access_token|api_key|apikey|key|password|pwd|pass|secret)=)[^&\s'"`|#)]+"#,
+        )
+        .expect("url query secret regex must be valid")
+    })
+}
+
+fn sanitize_shell_command(cmd: &str) -> String {
+    let masked_userinfo = url_userinfo_regex().replace_all(cmd, "${1}****@");
+    url_query_secret_regex()
+        .replace_all(&masked_userinfo, "${1}****")
+        .trim()
+        .to_string()
+}
+
 fn check_curl_pipe_shell(workflow: &Workflow, rule: &CicdRule, out: &mut Vec<Finding>) {
     let re = curl_pipe_regex();
     for job in &workflow.jobs {
@@ -157,7 +182,8 @@ fn check_curl_pipe_shell(workflow: &Workflow, rule: &CicdRule, out: &mut Vec<Fin
             };
             if let Some(m) = re.find(run) {
                 let line = step.run_line.unwrap_or(step.line);
-                out.push(emit(workflow, rule, line, m.as_str().trim().to_string()));
+                let evidence = sanitize_shell_command(m.as_str());
+                out.push(emit(workflow, rule, line, evidence));
             }
         }
     }
@@ -244,6 +270,27 @@ jobs:
 ";
         let wf = parse_workflow(".github/workflows/ci.yml", yaml).expect("parse workflow");
         assert!(evaluate_rules(&wf).is_empty());
+    }
+
+    #[test]
+    fn redacts_url_secrets_in_curl_pipe_evidence() {
+        let yaml = "\
+on: push
+permissions:
+  contents: read
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    steps:
+      - run: curl -fsSL https://user:p@ss@example.com/install.sh?token=tok123|bash
+";
+        let wf = parse_workflow(".github/workflows/setup.yml", yaml).expect("parse workflow");
+        let findings = evaluate_rules(&wf);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].id, "GHA-005");
+        assert!(!findings[0].evidence.contains("p@ss"));
+        assert!(!findings[0].evidence.contains("tok123"));
+        assert!(findings[0].evidence.contains("|bash"));
     }
 
     #[test]

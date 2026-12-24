@@ -50,3 +50,7 @@ jobs:
       - name: Run offline tests
         if: hashFiles('Cargo.toml') != ''
         run: cargo test
+
+      - name: Run WolfGate self-scan
+        if: hashFiles('Cargo.toml') != ''
+        run: cargo run -- scan . --exclude "tests/fixtures/**" --exclude "src/**"

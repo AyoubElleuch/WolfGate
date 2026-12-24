@@ -1,0 +1,53 @@
+- id: API-001
+  category: api
+  severity: high
+  title: Disabled TLS certificate verification
+  description: TLS certificate verification is explicitly disabled, exposing traffic to MITM attacks.
+  remediation: Enable strict TLS certificate validation and remove insecure bypass flags.
+  pattern: '(?i)(?:danger_accept_invalid_certs\s*\(\s*true\s*\)|rejectUnauthorized\s*:\s*false|InsecureSkipVerify\s*:\s*true|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*["'']?0|\bverify\s*=\s*False\b)'
+  redact_match: false
+
+- id: API-002
+  category: api
+  severity: medium
+  title: Permissive wildcard CORS configuration
+  description: Wildcard CORS origin (`*`) allows arbitrary websites to call this API.
+  remediation: Restrict CORS origins to an explicit allowlist of trusted domains.
+  pattern: '(?i)(?:Access-Control-Allow-Origin["'']?\s*[:=]\s*["'']\*["'']|allow_origins\s*[:=]\s*\[\s*["'']\*["'']\s*\]|origin\s*:\s*["'']\*["''])'
+  redact_match: false
+
+- id: API-003
+  category: api
+  severity: medium
+  title: Disabled rate limit or request timeout
+  description: API explicitly disables rate limiting or sets an unbounded timeout/body limit.
+  remediation: Configure explicit rate limits, request body size caps, and non-zero timeouts.
+  pattern: '(?i)(?:rate_?limit(?:ing)?\s*[:=]\s*false|body_?limit\s*[:=]\s*(?:0|["'']unlimited["''])|timeout\s*[:=]\s*0\b)'
+  redact_match: false
+
+- id: AUTH-001
+  category: auth
+  severity: critical
+  title: Insecure JWT verification or hardcoded signing secret
+  description: "JWT allows `alg: none`, skips expiration verification, or uses a hardcoded signing secret."
+  remediation: Reject `none` algorithms, enforce `exp` validation, and load strong signing keys from env.
+  pattern: '(?i)(?:["'']?\balg\b["'']?\s*[:=]\s*["'']none["'']|algorithms\s*[:=]\s*\[\s*["'']none["'']\s*\]|ignoreExpiration\s*:\s*true|verify_exp\s*[:=]\s*false|jwt_secret\s*[:=]\s*["''][^"''\s]{6,}["''])'
+  redact_match: true
+
+- id: AUTH-002
+  category: auth
+  severity: high
+  title: Insecure session cookie flags
+  description: Cookie explicitly disables `HttpOnly` or `Secure`, or sets `SameSite=None`.
+  remediation: Set `HttpOnly`, `Secure`, and `SameSite=Lax` (or `Strict`) on session cookies.
+  pattern: '(?i)(?:http_?only\s*[:=]\s*false|cookie_secure\s*[:=]\s*false|\bsecure\s*:\s*false\b|same_?site\s*[:=]\s*["'']?none["'']?)'
+  redact_match: false
+
+- id: AUTH-003
+  category: auth
+  severity: high
+  title: Auth token passed in URL query string
+  description: Passing tokens or API keys in URLs leaks them into server logs, browser history, and referrers.
+  remediation: Send tokens in the `Authorization` header or `HttpOnly` cookies instead of URL parameters.
+  pattern: '(?i)[?&](?:access_token|auth_token|api_key|apikey|jwt|token)=[^&\s"''`]+'
+  redact_match: true

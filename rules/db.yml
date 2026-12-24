@@ -1,0 +1,31 @@
+- id: DB-002
+  category: db
+  severity: critical
+  title: Publicly bound database port or default credentials
+  description: Database port is exposed on all interfaces or configured with default/empty credentials.
+  remediation: Bind database ports to 127.0.0.1 or a private network and remove default or empty passwords.
+  pattern: '(?i)(?:0\.0\.0\.0:(?:5432|3306|27017|6379|1433)\b|^\s*-\s*["'']?(?:5432|3306|27017|6379|1433):(?:5432|3306|27017|6379|1433)["'']?|MYSQL_ALLOW_EMPTY_PASSWORD\s*[:=]\s*["'']?(?:yes|true|1)["'']?|POSTGRES_PASSWORD\s*[:=]\s*["'']?(?:postgres|admin|root|password)["'']?|MYSQL_ROOT_PASSWORD\s*[:=]\s*["'']?(?:root|admin|password)["'']?)'
+
+- id: DB-003
+  category: db
+  severity: high
+  title: Overly broad database grant or disabled RLS
+  description: SQL grants all privileges broadly or disables Row-Level Security on a table.
+  remediation: Grant least-privilege table permissions and keep Row-Level Security enabled with policies.
+  pattern: '(?i)(?:\bGRANT\s+ALL(?:\s+PRIVILEGES)?\s+ON\b|\bDISABLE\s+ROW\s+LEVEL\s+SECURITY\b)'
+
+- id: DB-004
+  category: db
+  severity: critical
+  title: String-interpolated SQL query
+  description: Building SQL statements with string interpolation or template literals risks SQL injection.
+  remediation: Use parameterized queries or prepared statements with bound parameters.
+  pattern: '(?i)(?:`[^`]*\b(?:SELECT|INSERT|UPDATE|DELETE)\b[^`]*\$\{[^}]+\}[^`]*`|f["''][^"'']*\b(?:SELECT|INSERT|UPDATE|DELETE)\b[^"'']*\{[^}]+\}[^"'']*["'']|format!\s*\(\s*"[^"]*\b(?:SELECT|INSERT|UPDATE|DELETE)\b[^"]*\{[^}]*\})'
+
+- id: DB-005
+  category: db
+  severity: medium
+  title: Disabled database timeout or pool limit
+  description: Explicitly disabling statement/query timeouts or pool caps increases crash and exhaustion risk.
+  remediation: Configure non-zero statement timeouts, connection timeouts, and bounded connection pool sizes.
+  pattern: '(?i)\b(?:statement_timeout|lock_timeout|connect_timeout|query_timeout|max_connections|pool_size)\s*[:=]\s*["'']?(?:0|unlimited)["'']?(?:\b|$)'

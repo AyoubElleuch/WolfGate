@@ -244,6 +244,48 @@ mod tests {
     }
 
     #[test]
+    fn detects_modern_provider_tokens_and_json_escaped_pem() {
+        let scanner = SecretScanner::new();
+        let body = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4";
+        let tokens = [
+            format!("{}{}", "github_pat_", body),
+            format!("{}{}", "sk-proj-", body),
+            format!("{}{}", "sk-ant-api03-", body),
+            format!("{}{}", "sk-ant-admin01-", body),
+            format!("{}{}", "sk-or-v1-", body),
+            format!("{}{}", "hf_", body),
+            format!("{}{}{}{}", "SG.", "A1b2C3d4E5f6G7h8I9", ".", body),
+            format!("{}{}", "npm_", body),
+            format!("{}{}", "pypi-", body.repeat(2)),
+            format!("{}{}", "sbp_", body),
+            format!("{}{}", "dop_v1_", body),
+            format!("{}{}", "glpat-", body),
+        ];
+        let content = tokens.join("\n") + "\n";
+        let findings = scanner.scan_file(Path::new("src/config.ts"), &content);
+        assert_eq!(findings.len(), tokens.len());
+        for finding in &findings {
+            assert_eq!(finding.id, "SEC-001");
+            assert_eq!(finding.severity, Severity::Critical);
+            assert!(!finding.evidence.contains(body));
+        }
+
+        let benign = "pypi-mirror-internal-service\nhf_short\n";
+        assert!(scanner
+            .scan_file(Path::new("src/config.ts"), benign)
+            .is_empty());
+
+        let pem_header = format!("-----BEGIN {} PRIVATE KEY-----", "RSA");
+        let json_content = format!(
+            "{{\n  \"private_key\": \"{pem_header}\\nMIIEowIBAAKCAQEA\\n-----END RSA PRIVATE KEY-----\\n\"\n}}\n"
+        );
+        let pem_findings = scanner.scan_file(Path::new("service-account.json"), &json_content);
+        assert_eq!(pem_findings.len(), 1);
+        assert_eq!(pem_findings[0].id, "SEC-003");
+        assert!(pem_findings[0].evidence.contains("[REDACTED]"));
+    }
+
+    #[test]
     fn detects_private_key_header() {
         let scanner = SecretScanner::new();
         let content = format!("-----BEGIN {} PRIVATE KEY-----\n", "OPENSSH");

@@ -339,7 +339,9 @@ fn is_comment_line(line: &str) -> bool {
     trimmed.starts_with("//")
         || trimmed.starts_with('#')
         || trimmed.starts_with("/*")
-        || trimmed.starts_with('*')
+        || trimmed.starts_with("*/")
+        || trimmed.starts_with("* ")
+        || trimmed == "*"
 }
 
 fn route_needs_auth(method: &str, route_path: &str) -> bool {
@@ -348,38 +350,40 @@ fn route_needs_auth(method: &str, route_path: &str) -> bool {
         return false;
     }
 
+    let segments: Vec<&str> = lower_path.split('/').filter(|s| !s.is_empty()).collect();
+
     const PUBLIC_SEGMENTS: &[&str] = &[
-        "/health",
-        "/healthz",
-        "/ready",
-        "/readyz",
-        "/live",
-        "/livez",
-        "/ping",
-        "/status",
-        "/metrics",
-        "/version",
-        "/login",
-        "/signin",
-        "/sign-in",
-        "/signup",
-        "/sign-up",
-        "/register",
-        "/logout",
-        "/oauth",
-        "/callback",
-        "/forgot-password",
-        "/reset-password",
-        "/public",
-        "/static",
-        "/assets",
-        "/docs",
-        "/swagger",
-        "/openapi",
-        "/favicon",
-        "/webhook",
+        "health",
+        "healthz",
+        "ready",
+        "readyz",
+        "live",
+        "livez",
+        "ping",
+        "status",
+        "metrics",
+        "version",
+        "login",
+        "signin",
+        "sign-in",
+        "signup",
+        "sign-up",
+        "register",
+        "logout",
+        "oauth",
+        "callback",
+        "forgot-password",
+        "reset-password",
+        "public",
+        "static",
+        "assets",
+        "docs",
+        "swagger",
+        "openapi",
+        "favicon",
+        "webhook",
     ];
-    if PUBLIC_SEGMENTS.iter().any(|seg| lower_path.contains(seg)) {
+    if segments.iter().any(|seg| PUBLIC_SEGMENTS.contains(seg)) {
         return false;
     }
 
@@ -391,25 +395,25 @@ fn route_needs_auth(method: &str, route_path: &str) -> bool {
     }
 
     const SENSITIVE_GET_SEGMENTS: &[&str] = &[
-        "/admin",
-        "/internal",
-        "/private",
-        "/account",
-        "/profile",
-        "/users",
-        "/billing",
-        "/payments",
-        "/orders",
-        "/settings",
-        "/keys",
-        "/secrets",
-        "/tokens",
-        "/roles",
-        "/permissions",
+        "admin",
+        "internal",
+        "private",
+        "account",
+        "profile",
+        "users",
+        "billing",
+        "payments",
+        "orders",
+        "settings",
+        "keys",
+        "secrets",
+        "tokens",
+        "roles",
+        "permissions",
     ];
-    SENSITIVE_GET_SEGMENTS
+    segments
         .iter()
-        .any(|seg| lower_path.contains(seg))
+        .any(|seg| SENSITIVE_GET_SEGMENTS.contains(seg))
 }
 
 fn is_scannable_file(path: &Path, normalized_path: &str) -> bool {
@@ -511,13 +515,15 @@ app.get(\"/health\", healthHandler);
 app.post(\"/auth/login\", loginHandler);
 app.delete(\"/api/users/:id\", deleteUser);
 app.get(\"/admin/audit\", listAuditLogs);
+app.post(\"/api/login-history\", recordLogin);
 app.post(\"/api/orders\", requireAuth, createOrder);
 ";
         let js_findings = scanner.scan_file(Path::new("src/routes.ts"), js_routes);
         let auth4: Vec<_> = js_findings.iter().filter(|f| f.id == "AUTH-004").collect();
-        assert_eq!(auth4.len(), 2);
+        assert_eq!(auth4.len(), 3);
         assert_eq!(auth4[0].location.line, Some(3));
         assert_eq!(auth4[1].location.line, Some(4));
+        assert_eq!(auth4[2].location.line, Some(5));
 
         let py_routes = "\
 @app.post(\"/api/items\")

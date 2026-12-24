@@ -307,8 +307,33 @@ fn strip_sql_comments(content: &str) -> String {
     let bytes = content.as_bytes();
     let mut out = String::with_capacity(content.len());
     let mut i = 0;
+    let mut in_single_quote = false;
 
     while i < bytes.len() {
+        if in_single_quote {
+            if bytes[i] == b'\'' {
+                out.push('\'');
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'\'' {
+                    out.push('\'');
+                    i += 1;
+                } else {
+                    in_single_quote = false;
+                }
+                continue;
+            }
+            let ch = content[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if bytes[i] == b'\'' {
+            in_single_quote = true;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
         if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
@@ -323,6 +348,7 @@ fn strip_sql_comments(content: &str) -> String {
                 }
                 i += 1;
             }
+            out.push(' ');
             i = (i + 2).min(bytes.len());
             continue;
         }
@@ -561,10 +587,10 @@ const q = \"SELECT * FROM users WHERE id = $1\";
         let scanner = DbScanner::new();
         let sql = "\
 -- CREATE TABLE ignored_comment (id int);
-CREATE TABLE public.accounts (id uuid PRIMARY KEY);
+CREATE TABLE public.accounts (id uuid PRIMARY KEY, note text DEFAULT '--keep');
 CREATE TABLE public.orders (id uuid PRIMARY KEY);
 CREATE TEMP TABLE scratch_ids (id int);
-ALTER TABLE accounts ENABLE ROW LEVEL SECURITY;
+INSERT INTO accounts (note) VALUES ('--'); ALTER TABLE accounts ENABLE ROW LEVEL SECURITY;
 GRANT ALL PRIVILEGES
   ON TABLE orders
   TO public;

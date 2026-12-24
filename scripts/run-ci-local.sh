@@ -142,5 +142,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
   ACT_ARGS+=(-n)
 fi
 
-echo "wolfgate: running local CI dry-run via act + Docker (dummy secrets only)..."
+if [ "$DRY_RUN" -eq 1 ]; then
+  echo "wolfgate: running local CI dry-run via act + Docker (dummy secrets only)..."
+else
+  echo "wolfgate: running local CI via act + Docker (dummy secrets only)..."
+fi
 act "${ACT_ARGS[@]}"

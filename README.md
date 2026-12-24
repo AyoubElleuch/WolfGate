@@ -42,6 +42,12 @@ wolfgate rules list
 ./scripts/run-ci-local.sh -n       # Dry-run GitHub Actions locally via Docker + act (dummy secrets only)
 ```
 
+### Exit Codes
+
+- `0` — Clean (no findings at or above `--fail-on`, default `high`).
+- `1` — Findings at or above `--fail-on`.
+- `2` — Runtime, config, or argument error.
+
 ## Use with an AI Coding Agent
 
 Copy and paste this prompt into your AI coding agent or CLI harness to install WolfGate, scan the current repository locally, and review findings without exposing raw secrets:
@@ -55,12 +61,6 @@ Install and run WolfGate locally against this repository:
 4. Keep all secrets masked as printed by WolfGate—never read or echo raw credential values.
 5. Do not upload code or secrets to any external service.
 ```
-
-### Exit Codes
-
-- `0` — Clean (no findings at or above `--fail-on`, default `high`).
-- `1` — Findings at or above `--fail-on`.
-- `2` — Runtime, config, or argument error.
 
 ## Status
 

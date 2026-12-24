@@ -20,7 +20,12 @@
   title: String-interpolated SQL query
   description: Building SQL statements with string interpolation or template literals risks SQL injection.
   remediation: Use parameterized queries or prepared statements with bound parameters.
-  pattern: '(?i)(?:`[^`]*\b(?:SELECT|INSERT|UPDATE|DELETE)\b[^`]*\$\{[^}]+\}[^`]*`|f["''][^"'']*\b(?:SELECT|INSERT|UPDATE|DELETE)\b[^"'']*\{[^}]+\}[^"'']*["'']|format!\s*\(\s*"[^"]*\b(?:SELECT|INSERT|UPDATE|DELETE)\b[^"]*\{[^}]*\})'
+  # Pattern layout: three string forms joined by "|": backtick template, f-string, Rust format!.
+  # Each form matches an interpolation (${..} or {..}) only inside a real SQL statement:
+  # SELECT..FROM, INSERT INTO, UPDATE..SET or DELETE FROM. The interpolation may sit after,
+  # before, or inside the clause. Prose like "select a plan ${x}" does not match.
+  # Test: db_004_requires_sql_clause_context.
+  pattern: '(?i)(?:`[^`]*(?:\b(?:SELECT\b[^`]*\bFROM|INSERT\s+INTO|UPDATE\b[^`]*\bSET|DELETE\s+FROM)\b[^`]*\$\{[^}]+\}|\$\{[^}]+\}[^`]*\b(?:SELECT\b[^`]*\bFROM|INSERT\s+INTO|UPDATE\b[^`]*\bSET|DELETE\s+FROM)\b|\b(?:SELECT\b[^`]*\$\{[^}]+\}[^`]*\bFROM|UPDATE\b[^`]*\$\{[^}]+\}[^`]*\bSET)\b)[^`]*`|f["''][^"'']*(?:\b(?:SELECT\b[^"'']*\bFROM|INSERT\s+INTO|UPDATE\b[^"'']*\bSET|DELETE\s+FROM)\b[^"'']*\{[^}]+\}|\{[^}]+\}[^"'']*\b(?:SELECT\b[^"'']*\bFROM|INSERT\s+INTO|UPDATE\b[^"'']*\bSET|DELETE\s+FROM)\b|\b(?:SELECT\b[^"'']*\{[^}]+\}[^"'']*\bFROM|UPDATE\b[^"'']*\{[^}]+\}[^"'']*\bSET)\b)[^"'']*["'']|format!\s*\(\s*"[^"]*(?:\b(?:SELECT\b[^"]*\bFROM|INSERT\s+INTO|UPDATE\b[^"]*\bSET|DELETE\s+FROM)\b[^"]*\{[^}]*\}|\{[^}]*\}[^"]*\b(?:SELECT\b[^"]*\bFROM|INSERT\s+INTO|UPDATE\b[^"]*\bSET|DELETE\s+FROM)\b|\b(?:SELECT\b[^"]*\{[^}]*\}[^"]*\bFROM|UPDATE\b[^"]*\{[^}]*\}[^"]*\bSET)\b))'
 
 - id: DB-005
   category: db

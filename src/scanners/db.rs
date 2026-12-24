@@ -572,6 +572,47 @@ mod tests {
     }
 
     #[test]
+    fn db_004_requires_sql_clause_context() {
+        let scanner = DbScanner::new();
+        let code = "\
+const prose = `Please select a plan ${plan}`;
+const selectOnly = `SELECT * ${columns}`;
+const del = `DELETE FROM users WHERE id = ${id}`;
+const upd = f\"UPDATE users SET name = {name}\";
+const ins = format!(\"INSERT INTO users (name) VALUES ('{}')\", name);
+const selectCols = `SELECT ${columns} FROM users`;
+const updateTable = `UPDATE ${table} SET name = 'x'`;
+const fSelect = f\"SELECT {cols} FROM users\";
+const fmtUpdate = format!(\"UPDATE {} SET name = 'x'\", table);
+const interpFirst = `${prefix} SELECT * FROM users`;
+const proseUpdate = `Update ${name} from ${old}`;
+const proseSelect = `Please select ${plan} set up your account`;
+const fProse = f\"Update {name} from {old}\";
+const fmtProse = format!(\"Update {} from {}\", name, old);
+const noBoundary = `preselect ${cols} FROM users`;
+";
+        let lines: Vec<Option<usize>> = scanner
+            .scan_file(Path::new("src/repo.ts"), code)
+            .into_iter()
+            .filter(|f| f.id == "DB-004")
+            .map(|f| f.location.line)
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                Some(3),
+                Some(4),
+                Some(5),
+                Some(6),
+                Some(7),
+                Some(8),
+                Some(9),
+                Some(10)
+            ]
+        );
+    }
+
+    #[test]
     fn skips_clean_tls_and_parameterized_queries() {
         let scanner = DbScanner::new();
         let clean = "\

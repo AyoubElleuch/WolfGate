@@ -301,18 +301,20 @@ fn check_cookies(
         let has_samesite = attrs.iter().any(|p| p.starts_with("samesite="));
         let samesite_none = attrs.iter().any(|p| p.replace(' ', "") == "samesite=none");
 
-        let mut missing = Vec::new();
+        let mut issues = Vec::new();
         if !has_httponly {
-            missing.push("HttpOnly");
+            issues.push("HttpOnly");
         }
         if is_https && !has_secure {
-            missing.push("Secure");
+            issues.push("Secure");
         }
-        if !has_samesite || (samesite_none && !has_secure) {
-            missing.push("SameSite");
+        if !has_samesite {
+            issues.push("SameSite");
+        } else if samesite_none && !has_secure {
+            issues.push("SameSite=None without Secure");
         }
 
-        if !missing.is_empty() {
+        if !issues.is_empty() {
             let masked = redact_set_cookie(raw_cookie);
             findings.push(make_finding(
                 "AUTH-002",
@@ -320,8 +322,8 @@ fn check_cookies(
                 Severity::High,
                 "Insecure Set-Cookie attributes on live response",
                 &format!(
-                    "Response cookie is missing recommended security flag(s): {}.",
-                    missing.join(", ")
+                    "Response cookie has unsafe or missing attribute(s): {}.",
+                    issues.join(", ")
                 ),
                 "Set `HttpOnly; Secure; SameSite=Lax` (or `Strict`) on session cookies.",
                 &masked,
@@ -453,6 +455,24 @@ mod tests {
         assert!(findings
             .iter()
             .any(|f| f.id == "AUTH-002" && f.evidence.contains("sid=****")));
+    }
+
+    #[test]
+    fn reports_samesite_none_without_secure_accurately() {
+        let raw = "HTTP/1.1 200 OK\r\n\
+                   Strict-Transport-Security: max-age=31536000\r\n\
+                   Content-Security-Policy: default-src 'self'\r\n\
+                   X-Content-Type-Options: nosniff\r\n\
+                   Set-Cookie: sid=SecretToken123; HttpOnly; SameSite=None\r\n\r\n";
+        let resp = parse_http_headers("https://staging.acme.io/api", raw).expect("parse headers");
+        let findings = analyze_response(&resp, false);
+        let cookie = findings
+            .iter()
+            .find(|f| f.id == "AUTH-002")
+            .expect("cookie finding");
+        assert!(cookie.description.contains("SameSite=None without Secure"));
+        assert!(!cookie.description.contains("SameSite."));
+        assert!(!cookie.evidence.contains("SecretToken123"));
     }
 
     #[test]

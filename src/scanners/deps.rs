@@ -43,8 +43,18 @@ pub struct OsvPackage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OsvRange {
+    #[serde(rename = "type", default)]
+    pub range_type: Option<String>,
     #[serde(default)]
     pub events: Vec<OsvEvent>,
+}
+
+impl OsvRange {
+    fn is_git(&self) -> bool {
+        self.range_type
+            .as_deref()
+            .is_some_and(|range_type| range_type.eq_ignore_ascii_case("GIT"))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -335,6 +345,9 @@ fn matching_fixed_version(affected: &OsvAffected, version: &str) -> Option<Optio
     }
 
     for range in &affected.ranges {
+        if range.is_git() {
+            continue;
+        }
         let mut introduced: Option<&str> = None;
         for event in &range.events {
             if let Some(intro) = event.introduced.as_deref() {
@@ -363,6 +376,7 @@ fn first_fixed_version(affected: &OsvAffected) -> Option<String> {
     affected
         .ranges
         .iter()
+        .filter(|r| !r.is_git())
         .flat_map(|r| r.events.iter())
         .find_map(|e| e.fixed.clone())
 }
@@ -442,6 +456,7 @@ mod tests {
                 },
                 versions: Vec::new(),
                 ranges: vec![OsvRange {
+                    range_type: Some("ECOSYSTEM".to_string()),
                     events: vec![
                         OsvEvent {
                             introduced: Some("0".to_string()),
@@ -503,6 +518,41 @@ version = \"2.0.0\"
         let py_findings = scanner.scan_file(Path::new("requirements.txt"), reqs);
         assert_eq!(py_findings.len(), 1);
         assert_eq!(py_findings[0].id, "GHSA-py-1");
+    }
+
+    #[test]
+    fn skips_osv_git_ranges() {
+        let git_only: OsvAdvisory = serde_json::from_str(
+            r#"{
+                "id": "GHSA-git-open",
+                "affected": [{
+                    "package": { "ecosystem": "crates.io", "name": "demo-crate" },
+                    "ranges": [{ "type": "GIT", "events": [{ "introduced": "0" }] }]
+                }]
+            }"#,
+        )
+        .expect("valid git-only advisory");
+        let scanner = DepScanner::new(vec![git_only]);
+        let lock = "[[package]]\nname = \"demo-crate\"\nversion = \"1.1.9\"\n";
+        assert!(scanner.scan_file(Path::new("Cargo.lock"), lock).is_empty());
+
+        let mixed: OsvAdvisory = serde_json::from_str(
+            r#"{
+                "id": "GHSA-mixed-1",
+                "affected": [{
+                    "package": { "ecosystem": "crates.io", "name": "demo-crate" },
+                    "ranges": [
+                        { "type": "GIT", "events": [{ "introduced": "0" }, { "fixed": "deadbeefcafe" }] },
+                        { "type": "SEMVER", "events": [{ "introduced": "0" }, { "fixed": "1.2.0" }] }
+                    ]
+                }]
+            }"#,
+        )
+        .expect("valid mixed advisory");
+        let scanner = DepScanner::new(vec![mixed]);
+        let findings = scanner.scan_file(Path::new("Cargo.lock"), lock);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].remediation.contains("1.2.0"));
     }
 
     #[test]

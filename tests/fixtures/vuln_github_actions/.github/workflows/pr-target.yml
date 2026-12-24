@@ -1,0 +1,26 @@
+name: Vulnerable PR Target Workflow
+
+on:
+  pull_request_target:
+    types: [opened, synchronize]
+
+permissions: write-all
+
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR head (unpinned)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Print untrusted PR title
+        run: |
+          echo "PR: ${{ github.event.pull_request.title }}"
+
+      - name: Install remote tool via pipe
+        run: curl -fsSL https://example.com/install.sh | bash
+
+      - name: Use secret inline
+        run: echo "deploy=${{ secrets.DEPLOY_TOKEN }}"

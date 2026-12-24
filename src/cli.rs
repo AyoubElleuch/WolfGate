@@ -228,6 +228,8 @@ pub enum OutputFormat {
     Terminal,
     Json,
     Sarif,
+    Github,
+    Markdown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -619,6 +621,8 @@ mod tests {
     #[test]
     fn parses_all_subcommands() {
         assert!(Cli::try_parse_from(["wolfgate", "ci", "."]).is_ok());
+        assert!(Cli::try_parse_from(["wolfgate", "scan", ".", "--format", "github"]).is_ok());
+        assert!(Cli::try_parse_from(["wolfgate", "ci", ".", "--format", "markdown"]).is_ok());
         assert!(Cli::try_parse_from(["wolfgate", "db", "update"]).is_ok());
         assert!(Cli::try_parse_from(["wolfgate", "baseline", "save", "."]).is_ok());
         assert!(Cli::try_parse_from(["wolfgate", "init"]).is_ok());

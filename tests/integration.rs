@@ -314,6 +314,47 @@ fn exports_valid_sarif_2_1_0_with_redacted_evidence() {
 }
 
 #[test]
+fn renders_github_annotations_and_markdown_summary() {
+    let bin = env!("CARGO_BIN_EXE_wolfgate");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vuln_api_db");
+
+    let github = Command::new(bin)
+        .args([
+            "scan",
+            fixture.to_str().expect("utf-8 path"),
+            "--format",
+            "github",
+        ])
+        .output()
+        .expect("run wolfgate github format");
+    assert_eq!(github.status.code(), Some(1));
+    let github_out = String::from_utf8(github.stdout).expect("valid utf-8 github output");
+    assert!(github_out
+        .lines()
+        .any(|line| line.starts_with("::error file=")));
+    assert!(github_out
+        .lines()
+        .any(|line| line.starts_with("::warning file=")));
+    assert!(!github_out.contains("FakeFixturePass99"));
+
+    let markdown = Command::new(bin)
+        .args([
+            "scan",
+            fixture.to_str().expect("utf-8 path"),
+            "--format",
+            "markdown",
+        ])
+        .output()
+        .expect("run wolfgate markdown format");
+    assert_eq!(markdown.status.code(), Some(1));
+    let markdown_out = String::from_utf8(markdown.stdout).expect("valid utf-8 markdown output");
+    assert!(markdown_out.contains("## WolfGate Scan Summary"));
+    assert!(markdown_out.contains("| Severity | Rule | Location | Title | Evidence |"));
+    assert!(markdown_out.contains("API-001"));
+    assert!(!markdown_out.contains("FakeFixturePass99"));
+}
+
+#[test]
 fn scans_vuln_github_actions_fixture_and_ci_subcommand() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let vuln_gha = root.join("tests/fixtures/vuln_github_actions");

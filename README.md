@@ -29,6 +29,8 @@ wolfgate scan . --format json --output report.json
 wolfgate scan . --format sarif --output wolfgate.sarif
 wolfgate scan . --baseline .wolfgate-baseline.json --fail-on high
 wolfgate scan . --category db --skip-rule DB-001
+wolfgate scan . --format github
+wolfgate scan . --format markdown
 wolfgate ci . --format sarif --output ci.sarif
 wolfgate db update
 wolfgate baseline save . --exclude "tests/fixtures/**"
@@ -41,6 +43,9 @@ finding's line or on a comment-only line immediately before it. A trailing comme
 to its own line. Multiple rule IDs may follow the directive, separated by spaces or commas.
 `--skip-rule` skips rule IDs for one `scan`, `--category` keeps only matching categories, and
 `.wolfgate.toml` `ignore_rules = ["SEC-001"]` skips rules in every scan command.
+`--format github` emits escaped workflow commands for inline annotations. GitHub caps annotation
+display at 10 errors and 10 warnings per step, so large reports may be truncated in the PR view.
+`--format markdown` prints a summary table for `$GITHUB_STEP_SUMMARY` or PR comments.
 
 ### Automation Scripts
 

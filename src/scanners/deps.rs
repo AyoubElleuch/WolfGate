@@ -208,6 +208,9 @@ impl Scanner for DepScanner {
             "Cargo.lock" => parse_cargo_lock(content),
             "package-lock.json" => parse_package_lock(path, content),
             "requirements.txt" => parse_requirements_txt(content),
+            "go.sum" => parse_go_sum(content),
+            "pnpm-lock.yaml" => parse_pnpm_lock(path, content),
+            "yarn.lock" => parse_yarn_lock(content),
             _ => return Vec::new(),
         };
 
@@ -337,9 +340,177 @@ fn parse_requirements_txt(content: &str) -> Vec<Dependency> {
     deps
 }
 
+fn parse_go_sum(content: &str) -> Vec<Dependency> {
+    let mut seen = HashSet::new();
+    let mut deps = Vec::new();
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let Some(raw_version) = parts.next() else {
+            continue;
+        };
+        if raw_version.ends_with("/go.mod") {
+            continue;
+        }
+        if seen.insert((name.to_string(), raw_version.to_string())) {
+            deps.push(Dependency {
+                ecosystem: "Go",
+                name: name.to_string(),
+                version: raw_version.to_string(),
+                line: Some(idx + 1),
+            });
+        }
+    }
+
+    deps
+}
+
+fn parse_pnpm_lock(path: &Path, content: &str) -> Vec<Dependency> {
+    let parsed: serde_yaml::Value = match serde_yaml::from_str(content) {
+        Ok(value) => value,
+        Err(err) => {
+            eprintln!(
+                "wolfgate warning: failed to parse {}: {err}",
+                path.display()
+            );
+            return Vec::new();
+        }
+    };
+    let Some(packages) = parsed
+        .get("packages")
+        .and_then(serde_yaml::Value::as_mapping)
+    else {
+        return Vec::new();
+    };
+
+    let mut seen = HashSet::new();
+    let mut deps = Vec::new();
+    for (key, _) in packages {
+        let Some(key) = key.as_str() else {
+            continue;
+        };
+        let Some((name, version)) = parse_pnpm_package_key(key) else {
+            continue;
+        };
+        if seen.insert((name.clone(), version.clone())) {
+            deps.push(Dependency {
+                ecosystem: "npm",
+                name,
+                version,
+                line: None,
+            });
+        }
+    }
+
+    deps
+}
+
+fn parse_pnpm_package_key(key: &str) -> Option<(String, String)> {
+    let cleaned = key.trim().trim_matches(['\'', '"']);
+    let cleaned = cleaned.strip_prefix('/').unwrap_or(cleaned);
+    let base = cleaned.split('(').next().unwrap_or(cleaned);
+
+    let mut parsed = None;
+    if let Some((name, version)) = base.rsplit_once('@') {
+        let valid_name = if let Some(rest) = name.strip_prefix('@') {
+            rest.matches('/').count() == 1 && !rest.contains('@')
+        } else {
+            !name.is_empty() && !name.contains('/') && !name.contains('@')
+        };
+        if valid_name {
+            parsed = Some((name.to_string(), version.to_string()));
+        }
+    }
+    if parsed.is_none() {
+        let (name, version) = base.rsplit_once('/')?;
+        if name.is_empty() || version.is_empty() {
+            return None;
+        }
+        parsed = Some((name.to_string(), version.to_string()));
+    }
+
+    let (name, version) = parsed?;
+    let version = version.split('_').next().unwrap_or(&version);
+    if name.is_empty() || version.is_empty() {
+        None
+    } else {
+        Some((name, version.to_string()))
+    }
+}
+
+fn parse_yarn_lock(content: &str) -> Vec<Dependency> {
+    let mut seen = HashSet::new();
+    let mut deps = Vec::new();
+    let mut pending_names: Vec<(String, usize)> = Vec::new();
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_num = idx + 1;
+        if raw_line.starts_with('#') {
+            continue;
+        }
+        if !raw_line.starts_with(char::is_whitespace) && raw_line.trim_end().ends_with(':') {
+            pending_names.clear();
+            let header = raw_line.trim().trim_end_matches(':').trim();
+            for selector in header.split(',') {
+                let selector = selector.trim().trim_matches(['\'', '"']);
+                if let Some((name, _range)) = selector.rsplit_once('@') {
+                    if !name.is_empty() {
+                        pending_names.push((name.to_string(), line_num));
+                    }
+                }
+            }
+            continue;
+        }
+        if pending_names.is_empty() {
+            continue;
+        }
+        let trimmed = raw_line.trim();
+        let Some(rest) = trimmed.strip_prefix("version") else {
+            continue;
+        };
+        if !(rest.starts_with(':') || rest.starts_with(char::is_whitespace)) {
+            continue;
+        }
+        let version = rest
+            .trim_start()
+            .trim_start_matches(':')
+            .trim()
+            .trim_matches(['\'', '"'])
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        if version.is_empty() {
+            continue;
+        }
+        for (name, line) in pending_names.drain(..) {
+            if seen.insert((name.clone(), version.to_string())) {
+                deps.push(Dependency {
+                    ecosystem: "npm",
+                    name,
+                    version: version.to_string(),
+                    line: Some(line),
+                });
+            }
+        }
+    }
+
+    deps
+}
+
 /// Returns `Some(optional_fixed_version)` if `version` is affected, or `None` if unaffected.
 fn matching_fixed_version(affected: &OsvAffected, version: &str) -> Option<Option<String>> {
-    if affected.versions.iter().any(|v| v == version) {
+    if affected
+        .versions
+        .iter()
+        .any(|v| strip_leading_v(v) == strip_leading_v(version))
+    {
         let fixed = first_fixed_version(affected);
         return Some(fixed);
     }
@@ -404,8 +575,8 @@ fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
         }
     }
 
-    let a_pre = a.split_once('-').map(|(_, pre)| pre);
-    let b_pre = b.split_once('-').map(|(_, pre)| pre);
+    let a_pre = strip_leading_v(a).split_once('-').map(|(_, pre)| pre);
+    let b_pre = strip_leading_v(b).split_once('-').map(|(_, pre)| pre);
     match (a_pre, b_pre) {
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (Some(_), None) => std::cmp::Ordering::Less,
@@ -415,10 +586,18 @@ fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 fn parse_version_nums(v: &str) -> Vec<u64> {
-    let core = v.split(['-', '+']).next().unwrap_or(v);
+    let normalized = strip_leading_v(v);
+    let core = normalized.split(['-', '+']).next().unwrap_or(normalized);
     core.split('.')
         .map(|part| part.parse::<u64>().unwrap_or(0))
         .collect()
+}
+
+fn strip_leading_v(version: &str) -> &str {
+    version
+        .strip_prefix('v')
+        .or_else(|| version.strip_prefix('V'))
+        .unwrap_or(version)
 }
 
 fn parse_osv_severity(adv: &OsvAdvisory) -> Severity {
@@ -518,6 +697,57 @@ version = \"2.0.0\"
         let py_findings = scanner.scan_file(Path::new("requirements.txt"), reqs);
         assert_eq!(py_findings.len(), 1);
         assert_eq!(py_findings[0].id, "GHSA-py-1");
+    }
+
+    #[test]
+    fn matches_go_pnpm_and_yarn_lockfiles() {
+        let scanner = DepScanner::new(vec![
+            sample_advisory("GO-2024-1", "Go", "github.com/gin-gonic/gin", "1.9.1"),
+            sample_advisory("GHSA-pnpm-1", "npm", "lodash", "4.17.21"),
+            sample_advisory("GHSA-pnpm-2", "npm", "@scope/pkg", "1.0.1"),
+            sample_advisory("GHSA-yarn-1", "npm", "minimist", "1.2.6"),
+        ]);
+
+        let go_sum = "\
+github.com/gin-gonic/gin v1.9.0 h1:abc
+github.com/gin-gonic/gin v1.9.0/go.mod h1:def
+github.com/safe/pkg v1.0.0 h1:xyz
+";
+        let go_findings = scanner.scan_file(Path::new("go.sum"), go_sum);
+        assert_eq!(go_findings.len(), 1);
+        assert_eq!(go_findings[0].id, "GO-2024-1");
+        assert_eq!(go_findings[0].location.line, Some(1));
+        assert!(go_findings[0].remediation.contains("1.9.1"));
+        assert!(compare_versions("v1.2.3", "1.2.3").is_eq());
+        assert!(compare_versions("v1.9.0", "v1.9.1").is_lt());
+
+        let pnpm_lock = "\
+lockfileVersion: '9.0'
+packages:
+  lodash@4.17.19:
+    resolution: {integrity: sha512-test}
+  '@scope/pkg@1.0.0(react@18.2.0)':
+    resolution: {integrity: sha512-scope}
+  safe-pkg@2.0.0:
+    resolution: {integrity: sha512-safe}
+";
+        let pnpm_findings = scanner.scan_file(Path::new("pnpm-lock.yaml"), pnpm_lock);
+        let mut pnpm_ids: Vec<&str> = pnpm_findings.iter().map(|f| f.id.as_str()).collect();
+        pnpm_ids.sort();
+        assert_eq!(pnpm_ids, vec!["GHSA-pnpm-1", "GHSA-pnpm-2"]);
+
+        let yarn_lock = "\
+minimist@^1.2.0, minimist@^1.2.1:
+  version \"1.2.5\"
+  resolved \"https://registry.yarnpkg.com/minimist/-/minimist-1.2.5.tgz\"
+
+\"@scope/pkg@npm:^1.0.0\":
+  version: 1.0.0
+";
+        let yarn_findings = scanner.scan_file(Path::new("yarn.lock"), yarn_lock);
+        let mut yarn_ids: Vec<&str> = yarn_findings.iter().map(|f| f.id.as_str()).collect();
+        yarn_ids.sort();
+        assert_eq!(yarn_ids, vec!["GHSA-pnpm-2", "GHSA-yarn-1"]);
     }
 
     #[test]

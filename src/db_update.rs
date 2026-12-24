@@ -24,6 +24,7 @@ const OSV_ECOSYSTEMS: &[(&str, &str)] = &[
     ("crates.io", "crates-io.json"),
     ("npm", "npm.json"),
     ("PyPI", "pypi.json"),
+    ("Go", "go.json"),
 ];
 const MAX_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ZIP_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
@@ -519,6 +520,13 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn includes_go_in_osv_ecosystems() {
+        assert!(OSV_ECOSYSTEMS
+            .iter()
+            .any(|(ecosystem, file)| *ecosystem == "Go" && *file == "go.json"));
     }
 
     #[test]

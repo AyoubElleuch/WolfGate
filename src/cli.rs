@@ -5,6 +5,7 @@ use crate::config::{starter_config, Config, CONFIG_FILE_NAME};
 use crate::db_update;
 use crate::model::{ScanReport, Severity};
 use crate::output;
+use crate::probe;
 use crate::scanners::api::ApiScanner;
 use crate::scanners::cicd::CicdScanner;
 use crate::scanners::db::DbScanner;
@@ -96,6 +97,8 @@ pub enum Command {
         #[command(subcommand)]
         command: RulesCommand,
     },
+    /// Run an optional read-only live URL security probe against an authorized target.
+    Probe(ProbeArgs),
 }
 
 #[derive(Debug, Args)]
@@ -134,6 +137,32 @@ pub struct CiArgs {
     /// Repository path containing `.github/workflows`.
     #[arg(default_value = ".")]
     pub path: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct ProbeArgs {
+    /// Target HTTP(S) URL to probe (read-only).
+    pub url: String,
+
+    /// Confirm you own or have written authorization to probe this target.
+    #[arg(long)]
+    pub authorized: bool,
+
+    /// Expect HTTP 401/403 when requesting this URL without credentials.
+    #[arg(long)]
+    pub expect_auth: bool,
+
+    /// Output format for the probe report.
+    #[arg(long, value_enum, default_value_t = OutputFormat::Terminal)]
+    pub format: OutputFormat,
+
+    /// Minimum severity that causes a non-zero exit code (1).
+    #[arg(long, value_enum, default_value_t = FailOnSeverity::High)]
+    pub fail_on: FailOnSeverity,
+
+    /// Write the report to a file instead of stdout.
+    #[arg(long)]
+    pub output: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -247,6 +276,7 @@ pub fn run(cli: Cli) -> u8 {
             }
             EXIT_CLEAN
         }
+        Command::Probe(args) => run_probe(args),
     }
 }
 
@@ -372,6 +402,48 @@ fn run_baseline_save(path: &Path, output: &Path) -> u8 {
     EXIT_CLEAN
 }
 
+fn run_probe(args: ProbeArgs) -> u8 {
+    if !args.authorized {
+        eprintln!(
+            "wolfgate error: live URL probing requires --authorized to confirm you own or have permission to test the target."
+        );
+        return EXIT_ERROR;
+    }
+
+    let findings = match probe::probe_url(&args.url, args.expect_auth) {
+        Ok(list) => list,
+        Err(err) => {
+            eprintln!("wolfgate error: {err}");
+            return EXIT_ERROR;
+        }
+    };
+
+    let safe_target = db_update::redact_url(&args.url);
+    let report = ScanReport::new(safe_target, findings);
+    let use_color = args.output.is_none() && output::terminal::stdout_supports_color();
+    let rendered = match output::render_report(&report, args.format, use_color) {
+        Ok(text) => text,
+        Err(err) => {
+            eprintln!("wolfgate error: {err}");
+            return EXIT_ERROR;
+        }
+    };
+
+    if let Some(out_path) = args.output {
+        if let Err(err) = fs::write(&out_path, rendered) {
+            eprintln!(
+                "wolfgate error: failed to write {}: {err}",
+                out_path.display()
+            );
+            return EXIT_ERROR;
+        }
+    } else {
+        print!("{rendered}");
+    }
+
+    exit_code_for_report(&report, args.fail_on.into())
+}
+
 fn run_init(dir: &Path) -> u8 {
     let dest = dir.join(CONFIG_FILE_NAME);
     if dest.exists() {
@@ -438,6 +510,14 @@ mod tests {
         assert!(Cli::try_parse_from(["wolfgate", "baseline", "save", "."]).is_ok());
         assert!(Cli::try_parse_from(["wolfgate", "init"]).is_ok());
         assert!(Cli::try_parse_from(["wolfgate", "rules", "list"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "wolfgate",
+            "probe",
+            "https://staging.acme.io",
+            "--authorized",
+            "--expect-auth"
+        ])
+        .is_ok());
         assert!(Cli::try_parse_from(["wolfgate", "unknown"]).is_err());
     }
 
@@ -473,5 +553,10 @@ mod tests {
         ])
         .expect("parse missing path");
         assert_eq!(run(missing), EXIT_ERROR);
+
+        let unauthorized_probe =
+            Cli::try_parse_from(["wolfgate", "probe", "https://staging.acme.io"])
+                .expect("parse unauthorized probe");
+        assert_eq!(run(unauthorized_probe), EXIT_ERROR);
     }
 }

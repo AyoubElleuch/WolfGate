@@ -68,3 +68,62 @@ fn scans_clean_repo_with_zero_findings() {
     assert_eq!(code, 0);
     assert!(report.findings.is_empty());
 }
+
+#[test]
+fn baseline_save_and_diff_reports_only_new_findings() {
+    let bin = env!("CARGO_BIN_EXE_wolfgate");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let api_db = root.join("tests/fixtures/vuln_api_db");
+    let docker = root.join("tests/fixtures/vuln_dockerfile");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let baseline_file = std::env::temp_dir().join(format!("wolfgate_it_baseline_{nanos}.json"));
+
+    let save_out = Command::new(bin)
+        .args([
+            "baseline",
+            "save",
+            api_db.to_str().expect("utf-8 path"),
+            "--output",
+            baseline_file.to_str().expect("utf-8 path"),
+        ])
+        .output()
+        .expect("run baseline save");
+    assert_eq!(save_out.status.code(), Some(0));
+
+    let same_scan = Command::new(bin)
+        .args([
+            "scan",
+            api_db.to_str().expect("utf-8 path"),
+            "--baseline",
+            baseline_file.to_str().expect("utf-8 path"),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run baselined scan");
+    assert_eq!(same_scan.status.code(), Some(0));
+    let same_report: ScanReport =
+        serde_json::from_slice(&same_scan.stdout).expect("valid json report");
+    assert!(same_report.findings.is_empty());
+
+    let new_scan = Command::new(bin)
+        .args([
+            "scan",
+            docker.to_str().expect("utf-8 path"),
+            "--baseline",
+            baseline_file.to_str().expect("utf-8 path"),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run baselined scan on new findings");
+    assert_eq!(new_scan.status.code(), Some(1));
+    let new_report: ScanReport =
+        serde_json::from_slice(&new_scan.stdout).expect("valid json report");
+    assert!(new_report.findings.iter().any(|f| f.id == "DOC-001"));
+
+    let _ = std::fs::remove_file(&baseline_file);
+}

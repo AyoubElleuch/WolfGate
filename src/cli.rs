@@ -1,7 +1,16 @@
 //! Command-line interface definitions and exit code handling.
 
+use crate::config::{starter_config, Config, CONFIG_FILE_NAME};
 use crate::model::{ScanReport, Severity};
+use crate::output;
+use crate::scanners::api::ApiScanner;
+use crate::scanners::db::DbScanner;
+use crate::scanners::deps::DepScanner;
+use crate::scanners::docker::DockerScanner;
+use crate::scanners::secrets::SecretScanner;
+use crate::scanners::{run_scanners_with_excludes, Scanner};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Exit code when no findings meet or exceed `--fail-on`.
@@ -12,6 +21,27 @@ pub const EXIT_FINDINGS: u8 = 1;
 
 /// Exit code for runtime, config, or invalid CLI argument errors.
 pub const EXIT_ERROR: u8 = 2;
+
+const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
+    ("SEC-001", "critical", "Known API key/token prefix"),
+    ("SEC-002", "high", "High-entropy secret assignment"),
+    ("SEC-003", "high", "Committed private key header"),
+    ("DOC-001", "high", "Dockerfile runs container as root"),
+    ("DOC-002", "medium", "Unpinned Dockerfile base image"),
+    ("DOC-003", "high", "Committed .env file with values"),
+    ("DOC-004", "medium", "Dockerfile ADD fetches remote URL"),
+    ("API-001", "high", "Insecure HTTP or disabled TLS check"),
+    ("API-002", "medium", "Permissive wildcard CORS"),
+    ("API-003", "medium", "Disabled rate limit or timeout"),
+    ("AUTH-001", "critical", "Weak JWT config or hardcoded secret"),
+    ("AUTH-002", "high", "Insecure session cookie flags"),
+    ("AUTH-003", "high", "Auth token passed in URL query"),
+    ("DB-001", "high", "Database URI missing TLS/SSL"),
+    ("DB-002", "critical", "Exposed DB port or default creds"),
+    ("DB-003", "high", "Broad DB grant, disabled RLS, or admin role"),
+    ("DB-004", "critical", "String-interpolated SQL query"),
+    ("DB-005", "medium", "Disabled DB timeout or pool cap"),
+];
 
 /// WolfGate offline-first security scanner CLI.
 #[derive(Debug, Parser)]
@@ -157,39 +187,107 @@ fn ensure_path_exists(path: &Path) -> bool {
     false
 }
 
+fn build_scanners(config: &Config) -> Vec<Box<dyn Scanner>> {
+    let dep_scanner = match &config.osv_cache_dir {
+        Some(dir) => DepScanner::from_cache_dir(dir),
+        None => DepScanner::default(),
+    };
+    vec![
+        Box::new(SecretScanner::new()),
+        Box::new(DockerScanner::new()),
+        Box::new(ApiScanner::new()),
+        Box::new(DbScanner::new()),
+        Box::new(dep_scanner),
+    ]
+}
+
 /// Dispatches a parsed CLI command and returns the process exit code (`0`, `1`, or `2`).
 pub fn run(cli: Cli) -> u8 {
     match cli.command {
-        Command::Scan(args) => {
-            if !ensure_path_exists(&args.path) {
-                return EXIT_ERROR;
-            }
-            let report = ScanReport::new(args.path.display().to_string(), Vec::new());
-            exit_code_for_report(&report, args.fail_on.into())
-        }
+        Command::Scan(args) => run_scan(args),
         Command::Ci(args) => {
             if !ensure_path_exists(&args.path) {
                 return EXIT_ERROR;
             }
-            let report = ScanReport::new(args.path.display().to_string(), Vec::new());
-            exit_code_for_report(&report, Severity::High)
+            eprintln!("wolfgate: CI/CD workflow analysis is planned for Phase 2.");
+            EXIT_CLEAN
         }
         Command::Db {
             command: DbCommand::Update { .. },
-        } => EXIT_CLEAN,
+        } => {
+            eprintln!("wolfgate: advisory database updates are planned for Phase 3.");
+            EXIT_CLEAN
+        }
         Command::Baseline {
             command: BaselineCommand::Save { path, .. },
         } => {
             if !ensure_path_exists(&path) {
                 return EXIT_ERROR;
             }
+            eprintln!("wolfgate: baseline save/diff is planned for Phase 2.");
             EXIT_CLEAN
         }
-        Command::Init => EXIT_CLEAN,
+        Command::Init => run_init(Path::new(".")),
         Command::Rules {
             command: RulesCommand::List,
-        } => EXIT_CLEAN,
+        } => {
+            for (id, sev, title) in BUILTIN_RULES_SUMMARY {
+                println!("{id:<10} {sev:<10} {title}");
+            }
+            EXIT_CLEAN
+        }
     }
+}
+
+fn run_scan(args: ScanArgs) -> u8 {
+    if !ensure_path_exists(&args.path) {
+        return EXIT_ERROR;
+    }
+
+    let config = Config::load(&args.path);
+    let mut excludes = config.exclude.clone();
+    excludes.extend(args.exclude);
+
+    let scanners = build_scanners(&config);
+    let findings = run_scanners_with_excludes(&args.path, &scanners, &excludes);
+    let report = ScanReport::new(args.path.display().to_string(), findings);
+
+    let use_color = args.output.is_none() && output::terminal::stdout_supports_color();
+    let rendered = match output::render_report(&report, args.format, use_color) {
+        Ok(text) => text,
+        Err(err) => {
+            eprintln!("wolfgate error: {err}");
+            return EXIT_ERROR;
+        }
+    };
+
+    if let Some(out_path) = args.output {
+        if let Err(err) = fs::write(&out_path, rendered) {
+            eprintln!(
+                "wolfgate error: failed to write {}: {err}",
+                out_path.display()
+            );
+            return EXIT_ERROR;
+        }
+    } else {
+        print!("{rendered}");
+    }
+
+    exit_code_for_report(&report, args.fail_on.into())
+}
+
+fn run_init(dir: &Path) -> u8 {
+    let dest = dir.join(CONFIG_FILE_NAME);
+    if dest.exists() {
+        eprintln!("wolfgate error: {} already exists", dest.display());
+        return EXIT_ERROR;
+    }
+    if let Err(err) = fs::write(&dest, starter_config()) {
+        eprintln!("wolfgate error: failed to write {}: {err}", dest.display());
+        return EXIT_ERROR;
+    }
+    println!("Created {}", dest.display());
+    EXIT_CLEAN
 }
 
 #[cfg(test)]
@@ -271,8 +369,13 @@ mod tests {
         assert_eq!(high_code, EXIT_FINDINGS);
         assert_eq!(critical_code, EXIT_CLEAN);
 
-        let missing = Cli::try_parse_from(["wolfgate", "scan", "__definitely_missing_path__"])
-            .expect("parse missing path");
+        let missing_path = std::env::temp_dir().join("__wolfgate_missing_path__");
+        let missing = Cli::try_parse_from([
+            "wolfgate",
+            "scan",
+            missing_path.to_str().expect("utf-8 temp path"),
+        ])
+        .expect("parse missing path");
         assert_eq!(run(missing), EXIT_ERROR);
     }
 }

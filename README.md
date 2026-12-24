@@ -28,8 +28,18 @@ wolfgate scan .
 wolfgate scan . --format json --output report.json
 wolfgate scan . --format sarif --output wolfgate.sarif
 wolfgate scan . --baseline .wolfgate-baseline.json --fail-on high
+wolfgate ci .
+wolfgate db update
 wolfgate baseline save .
+wolfgate probe https://staging.example.com --authorized --expect-auth
 wolfgate rules list
+```
+
+### Automation Scripts
+
+```bash
+./scripts/install-hooks.sh         # Install Git pre-commit hook for staged files
+./scripts/run-ci-local.sh -n       # Dry-run GitHub Actions locally via Docker + act (dummy secrets only)
 ```
 
 ### Exit Codes
@@ -38,9 +48,23 @@ wolfgate rules list
 - `1` — Findings at or above `--fail-on`.
 - `2` — Runtime, config, or argument error.
 
+## Use with an AI Coding Agent
+
+Copy and paste this prompt into your AI coding agent or CLI harness to install WolfGate, scan the current repository locally, and review findings without exposing raw secrets:
+
+```text
+Install and run WolfGate locally against this repository:
+1. Check if `wolfgate` is on PATH. If not, install it from source with:
+   `cargo install --git https://github.com/AyoubElleuch/WolfGate.git`
+2. Run `wolfgate scan . --fail-on high` in the terminal (add `--exclude` for any intentional test fixtures).
+3. Summarize the findings by severity with file paths, line numbers, risk explanation, and concrete fixes.
+4. Keep all secrets masked as printed by WolfGate—never read or echo raw credential values.
+5. Do not upload code or secrets to any external service.
+```
+
 ## Status
 
-Early development. See the roadmap for Phase 1–4 progress.
+Phases 1–3 are complete (core scanners, offline CI/CD engine, baseline diff, SARIF 2.1.0, pre-commit hook, local Docker/act dry-run, local OSV updater, and optional read-only live URL probe). Phase 4 extensibility is next.
 
 ## License
 

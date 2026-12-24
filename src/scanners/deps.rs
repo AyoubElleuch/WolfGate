@@ -2,14 +2,14 @@
 
 use crate::model::{compute_fingerprint, Finding, Location, Severity};
 use crate::scanners::Scanner;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
 /// Subset of an OSV vulnerability advisory record.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OsvAdvisory {
     pub id: String,
     #[serde(default)]
@@ -20,13 +20,13 @@ pub struct OsvAdvisory {
     pub affected: Vec<OsvAffected>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OsvDatabaseSpecific {
     #[serde(default)]
     pub severity: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OsvAffected {
     pub package: OsvPackage,
     #[serde(default)]
@@ -35,19 +35,19 @@ pub struct OsvAffected {
     pub ranges: Vec<OsvRange>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OsvPackage {
     pub ecosystem: String,
     pub name: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OsvRange {
     #[serde(default)]
     pub events: Vec<OsvEvent>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OsvEvent {
     #[serde(default)]
     pub introduced: Option<String>,
@@ -96,6 +96,13 @@ impl DepScanner {
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("json"));
             if !is_json {
+                continue;
+            }
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("meta.json"))
+            {
                 continue;
             }
 

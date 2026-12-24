@@ -1,5 +1,6 @@
 //! Command-line interface definitions and exit code handling.
 
+use crate::baseline::Baseline;
 use crate::config::{starter_config, Config, CONFIG_FILE_NAME};
 use crate::model::{ScanReport, Severity};
 use crate::output;
@@ -51,12 +52,13 @@ const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
     ),
     ("AUTH-002", "high", "Insecure session cookie flags"),
     ("AUTH-003", "high", "Auth token passed in URL query"),
+    ("AUTH-004", "high", "API route missing authentication guard"),
     ("DB-001", "high", "Database URI missing TLS/SSL"),
     ("DB-002", "critical", "Exposed DB port or default creds"),
     (
         "DB-003",
         "high",
-        "Broad DB grant, disabled RLS, or admin role",
+        "Broad DB grant, missing/disabled RLS, or admin role",
     ),
     ("DB-004", "critical", "String-interpolated SQL query"),
     ("DB-005", "medium", "Disabled DB timeout or pool cap"),
@@ -233,14 +235,8 @@ pub fn run(cli: Cli) -> u8 {
             EXIT_CLEAN
         }
         Command::Baseline {
-            command: BaselineCommand::Save { path, .. },
-        } => {
-            if !ensure_path_exists(&path) {
-                return EXIT_ERROR;
-            }
-            eprintln!("wolfgate: baseline save/diff is planned for Phase 2.");
-            EXIT_CLEAN
-        }
+            command: BaselineCommand::Save { path, output },
+        } => run_baseline_save(&path, &output),
         Command::Init => run_init(Path::new(".")),
         Command::Rules {
             command: RulesCommand::List,
@@ -263,7 +259,16 @@ fn run_scan(args: ScanArgs) -> u8 {
     excludes.extend(args.exclude);
 
     let scanners = build_scanners(&config);
-    let findings = run_scanners_with_excludes(&args.path, &scanners, &excludes);
+    let mut findings = run_scanners_with_excludes(&args.path, &scanners, &excludes);
+    if let Some(baseline_path) = &args.baseline {
+        match Baseline::load(baseline_path) {
+            Ok(baseline) => findings = baseline.filter_new(findings),
+            Err(err) => {
+                eprintln!("wolfgate error: {err}");
+                return EXIT_ERROR;
+            }
+        }
+    }
     let report = ScanReport::new(args.path.display().to_string(), findings);
 
     let use_color = args.output.is_none() && output::terminal::stdout_supports_color();
@@ -310,6 +315,29 @@ fn run_ci(args: CiArgs) -> u8 {
     }
 
     exit_code_for_report(&report, Severity::High)
+}
+
+fn run_baseline_save(path: &Path, output: &Path) -> u8 {
+    if !ensure_path_exists(path) {
+        return EXIT_ERROR;
+    }
+
+    let config = Config::load(path);
+    let scanners = build_scanners(&config);
+    let findings = run_scanners_with_excludes(path, &scanners, &config.exclude);
+    let baseline = Baseline::from_findings(&findings);
+
+    if let Err(err) = baseline.save(output) {
+        eprintln!("wolfgate error: {err}");
+        return EXIT_ERROR;
+    }
+
+    println!(
+        "Saved baseline with {} unique finding(s) to {}",
+        baseline.fingerprints.len(),
+        output.display()
+    );
+    EXIT_CLEAN
 }
 
 fn run_init(dir: &Path) -> u8 {

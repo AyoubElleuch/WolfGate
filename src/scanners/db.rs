@@ -4,6 +4,7 @@ use crate::model::{compute_fingerprint, Finding, Location, Severity};
 use crate::scanners::Scanner;
 use regex::Regex;
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::path::Path;
 
 const BUILTIN_DB_RULES_YAML: &str = include_str!("../../rules/db.yml");
@@ -35,9 +36,16 @@ struct CompiledDbRule {
 }
 
 /// Scans code, SQL, and config files for database security misconfigurations.
+///
+/// For `.sql` migration files, `DB-003` also flags `CREATE TABLE` statements that lack a matching
+/// `ALTER TABLE ... ENABLE/FORCE ROW LEVEL SECURITY` in the same file (Postgres/Supabase-style RLS
+/// heuristic; temporary tables are ignored).
 pub struct DbScanner {
     rules: Vec<CompiledDbRule>,
     db_uri_regex: Regex,
+    create_table_regex: Regex,
+    enable_rls_regex: Regex,
+    multiline_grant_all_regex: Regex,
 }
 
 impl Default for DbScanner {
@@ -71,10 +79,24 @@ impl DbScanner {
         let db_uri_regex =
             Regex::new(r#"(?i)\b(?:postgres(?:ql)?|mysql|mongodb|redis)://[^\s"'`<>]+"#)
                 .expect("db uri regex must be valid");
+        let create_table_regex = Regex::new(
+            r#"(?i)\bCREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:["`]?([A-Za-z_][A-Za-z0-9_]*)["`]?\s*\.\s*)?["`]?([A-Za-z_][A-Za-z0-9_]*)["`]?"#,
+        )
+        .expect("create table regex must be valid");
+        let enable_rls_regex = Regex::new(
+            r#"(?i)\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:["`]?([A-Za-z_][A-Za-z0-9_]*)["`]?\s*\.\s*)?["`]?([A-Za-z_][A-Za-z0-9_]*)["`]?\s+(?:ENABLE|FORCE)\s+ROW\s+LEVEL\s+SECURITY\b"#,
+        )
+        .expect("enable rls regex must be valid");
+        let multiline_grant_all_regex =
+            Regex::new(r"(?i)\bGRANT\s+ALL(?:\s+PRIVILEGES)?[ \t]*\r?\n\s*ON\b")
+                .expect("multiline grant all regex must be valid");
 
         Self {
             rules,
             db_uri_regex,
+            create_table_regex,
+            enable_rls_regex,
+            multiline_grant_all_regex,
         }
     }
 }
@@ -175,8 +197,180 @@ impl Scanner for DbScanner {
             }
         }
 
+        self.scan_sql_migrations(path, &file_str, content, &mut findings);
+
         findings
     }
+}
+
+impl DbScanner {
+    fn scan_sql_migrations(
+        &self,
+        path: &Path,
+        file_str: &str,
+        content: &str,
+        findings: &mut Vec<Finding>,
+    ) {
+        let is_sql = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("sql"));
+        if !is_sql {
+            return;
+        }
+
+        let cleaned = strip_sql_comments(content);
+
+        let mut rls_enabled: HashSet<String> = HashSet::new();
+        for caps in self.enable_rls_regex.captures_iter(&cleaned) {
+            let schema = caps.get(1).map(|m| m.as_str());
+            let Some(table) = caps.get(2).map(|m| m.as_str()) else {
+                continue;
+            };
+            rls_enabled.insert(normalize_sql_table(schema, table));
+        }
+
+        for caps in self.create_table_regex.captures_iter(&cleaned) {
+            let Some(full_match) = caps.get(0) else {
+                continue;
+            };
+            let schema = caps.get(1).map(|m| m.as_str());
+            let Some(table) = caps.get(2).map(|m| m.as_str()) else {
+                continue;
+            };
+            let key = normalize_sql_table(schema, table);
+            if rls_enabled.contains(&key) {
+                continue;
+            }
+
+            let display_name = match schema {
+                Some(s) => format!("{s}.{table}"),
+                None => table.to_string(),
+            };
+            let line_num = byte_offset_to_line(&cleaned, full_match.start());
+            let evidence = full_match.as_str().trim().to_string();
+            let fingerprint = compute_fingerprint("DB-003", file_str, &evidence);
+
+            findings.push(Finding {
+                id: "DB-003".to_string(),
+                fingerprint,
+                category: "db".to_string(),
+                severity: Severity::High,
+                title: "SQL table missing Row-Level Security (RLS)".to_string(),
+                description: format!(
+                    "Table `{display_name}` is created without an `ENABLE ROW LEVEL SECURITY` statement in this migration."
+                ),
+                remediation: format!(
+                    "Add `ALTER TABLE {display_name} ENABLE ROW LEVEL SECURITY;` and define explicit least-privilege RLS policies."
+                ),
+                evidence,
+                location: Location {
+                    file: file_str.to_string(),
+                    line: Some(line_num),
+                    column: None,
+                },
+            });
+        }
+
+        for m in self.multiline_grant_all_regex.find_iter(&cleaned) {
+            let line_num = byte_offset_to_line(&cleaned, m.start());
+            let evidence = m
+                .as_str()
+                .split_whitespace()
+                .collect::<Vec<&str>>()
+                .join(" ");
+            let fingerprint = compute_fingerprint("DB-003", file_str, &evidence);
+            findings.push(Finding {
+                id: "DB-003".to_string(),
+                fingerprint,
+                category: "db".to_string(),
+                severity: Severity::High,
+                title: "Overly broad database grant or disabled RLS".to_string(),
+                description: String::from(
+                    "SQL grants all privileges broadly across a table, schema, or database.",
+                ),
+                remediation: String::from(
+                    "Grant least-privilege table permissions instead of `GRANT ALL`.",
+                ),
+                evidence,
+                location: Location {
+                    file: file_str.to_string(),
+                    line: Some(line_num),
+                    column: None,
+                },
+            });
+        }
+    }
+}
+
+fn strip_sql_comments(content: &str) -> String {
+    let bytes = content.as_bytes();
+    let mut out = String::with_capacity(content.len());
+    let mut i = 0;
+    let mut in_single_quote = false;
+
+    while i < bytes.len() {
+        if in_single_quote {
+            if bytes[i] == b'\'' {
+                out.push('\'');
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'\'' {
+                    out.push('\'');
+                    i += 1;
+                } else {
+                    in_single_quote = false;
+                }
+                continue;
+            }
+            let ch = content[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if bytes[i] == b'\'' {
+            in_single_quote = true;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            out.push(' ');
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        let ch = content[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn normalize_sql_table(schema: Option<&str>, table: &str) -> String {
+    let t = table.to_ascii_lowercase();
+    match schema {
+        Some(s) if !s.eq_ignore_ascii_case("public") => {
+            format!("{}.{t}", s.to_ascii_lowercase())
+        }
+        _ => t,
+    }
+}
+
+fn byte_offset_to_line(text: &str, offset: usize) -> usize {
+    text[..offset].bytes().filter(|&b| b == b'\n').count() + 1
 }
 
 fn is_scannable_file(path: &Path, normalized_path: &str) -> bool {
@@ -386,5 +580,29 @@ const prod = \"postgres://app_user:secret@db.acme.io:5432/app?sslmode=verify-ful
 const q = \"SELECT * FROM users WHERE id = $1\";
 ";
         assert!(scanner.scan_file(Path::new("src/db.ts"), clean).is_empty());
+    }
+
+    #[test]
+    fn flags_missing_rls_and_multiline_grant_all_in_sql_migrations() {
+        let scanner = DbScanner::new();
+        let sql = "\
+-- CREATE TABLE ignored_comment (id int);
+CREATE TABLE public.accounts (id uuid PRIMARY KEY, note text DEFAULT '--keep');
+CREATE TABLE public.orders (id uuid PRIMARY KEY);
+CREATE TEMP TABLE scratch_ids (id int);
+INSERT INTO accounts (note) VALUES ('--'); ALTER TABLE accounts ENABLE ROW LEVEL SECURITY;
+GRANT ALL PRIVILEGES
+  ON TABLE orders
+  TO public;
+";
+        let findings = scanner.scan_file(Path::new("migrations/002_init.sql"), sql);
+        assert_eq!(findings.len(), 2);
+        assert!(findings.iter().all(|f| f.id == "DB-003"));
+        assert!(findings.iter().any(|f| f.location.line == Some(3)
+            && f.title.contains("Row-Level Security")
+            && f.description.contains("public.orders")));
+        assert!(findings
+            .iter()
+            .any(|f| f.location.line == Some(6) && f.evidence.contains("GRANT ALL PRIVILEGES ON")));
     }
 }

@@ -39,8 +39,8 @@ struct CompiledApiRule {
 /// Scans application code and config files for API and token/session security issues.
 ///
 /// Route auth-guard checks (`AUTH-004`) use line-window heuristics for Express/Fastify/Hono/Koa
-/// and Flask/FastAPI route declarations; router-level `.use()` / `APIRouter(dependencies=...)`
-/// guards in the same file suppress per-route findings.
+/// and FastAPI/Flask 2+ HTTP-method decorators (`@app.get`, `@router.post`, etc.); router-level
+/// `.use()` / `APIRouter(dependencies=...)` guards in the same file suppress per-route findings.
 pub struct ApiScanner {
     rules: Vec<CompiledApiRule>,
     plain_http_regex: Regex,
@@ -92,7 +92,7 @@ impl ApiScanner {
         )
         .expect("auth guard regex must be valid");
         let file_guard_regex = Regex::new(
-            r"(?i)(?:\b(?:app|router|server|api)\.use\s*\([^)]*(?:auth|jwt|session|token|protect|guard|verify)|\bAPIRouter\s*\([^)]*dependencies\s*=|\bbefore_request\b)",
+            r"(?i)(?:\b(?:app|router|server|api)\.use\s*\([^)]*(?:auth|jwt|passport|protect|guard|verify)|\bAPIRouter\s*\([^)]*dependencies\s*=|\bbefore_request\b)",
         )
         .expect("file guard regex must be valid");
 
@@ -224,7 +224,7 @@ impl ApiScanner {
         let lines: Vec<&str> = content.lines().collect();
         if lines
             .iter()
-            .filter(|l| !is_comment_line(l))
+            .filter(|l| !is_comment_line(l, is_py))
             .any(|l| self.file_guard_regex.is_match(l))
         {
             return;
@@ -237,7 +237,7 @@ impl ApiScanner {
         };
 
         for (idx, line) in lines.iter().enumerate() {
-            if is_comment_line(line) {
+            if is_comment_line(line, is_py) {
                 continue;
             }
             let Some(caps) = route_regex.captures(line) else {
@@ -298,7 +298,7 @@ impl ApiScanner {
 
             let window: String = lines[start..end]
                 .iter()
-                .filter(|l| !is_comment_line(l))
+                .filter(|l| !is_comment_line(l, is_py))
                 .copied()
                 .collect::<Vec<&str>>()
                 .join("\n");
@@ -334,10 +334,12 @@ impl ApiScanner {
     }
 }
 
-fn is_comment_line(line: &str) -> bool {
+fn is_comment_line(line: &str, is_py: bool) -> bool {
     let trimmed = line.trim_start();
+    if is_py {
+        return trimmed.starts_with('#');
+    }
     trimmed.starts_with("//")
-        || trimmed.starts_with('#')
         || trimmed.starts_with("/*")
         || trimmed.starts_with("*/")
         || trimmed.starts_with("* ")

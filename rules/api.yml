@@ -29,7 +29,7 @@
   category: auth
   severity: critical
   title: Insecure JWT verification or hardcoded signing secret
-  description: JWT allows `alg: none`, skips expiration verification, or uses a hardcoded signing secret.
+  description: "JWT allows `alg: none`, skips expiration verification, or uses a hardcoded signing secret."
   remediation: Reject `none` algorithms, enforce `exp` validation, and load strong signing keys from env.
   pattern: '(?i)(?:["'']?\balg\b["'']?\s*[:=]\s*["'']none["'']|algorithms\s*[:=]\s*\[\s*["'']none["'']\s*\]|ignoreExpiration\s*:\s*true|verify_exp\s*[:=]\s*false|jwt_secret\s*[:=]\s*["''][^"''\s]{6,}["''])'
   redact_match: true

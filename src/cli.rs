@@ -14,7 +14,10 @@ use crate::scanners::deps::DepScanner;
 use crate::scanners::docker::DockerScanner;
 use crate::scanners::iac::IacScanner;
 use crate::scanners::secrets::SecretScanner;
-use crate::scanners::{filter_findings, run_scanners_with_excludes, Scanner};
+use crate::scanners::{
+    collect_git_diff_files, filter_findings, run_scanners_on_files, run_scanners_with_excludes,
+    Scanner,
+};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -160,6 +163,14 @@ pub struct ScanArgs {
     /// Refresh the local OSV advisory cache before scanning.
     #[arg(long)]
     pub update_db: bool,
+
+    /// Scan only files changed relative to a Git ref (e.g. `origin/main` or `HEAD~1`).
+    #[arg(long, value_name = "REF", conflicts_with = "staged")]
+    pub diff: Option<String>,
+
+    /// Scan only files currently staged in the Git index.
+    #[arg(long, conflicts_with = "diff")]
+    pub staged: bool,
 }
 
 #[derive(Debug, Args)]
@@ -396,8 +407,23 @@ fn run_scan(args: ScanArgs) -> u8 {
     let mut excludes = config.exclude.clone();
     excludes.extend(args.exclude);
 
+    let git_files = if args.staged || args.diff.is_some() {
+        match collect_git_diff_files(&args.path, args.diff.as_deref(), args.staged, &excludes) {
+            Ok(files) => Some(files),
+            Err(err) => {
+                eprintln!("wolfgate error: {err}");
+                return EXIT_ERROR;
+            }
+        }
+    } else {
+        None
+    };
+
     let scanners = build_scanners(&cache_dir);
-    let mut findings = run_scanners_with_excludes(&args.path, &scanners, &excludes);
+    let mut findings = match git_files {
+        Some(files) => run_scanners_on_files(&args.path, &files, &scanners),
+        None => run_scanners_with_excludes(&args.path, &scanners, &excludes),
+    };
     let mut ignore_rules = config.ignore_rules;
     ignore_rules.extend(args.skip_rule);
     findings = filter_findings(findings, &ignore_rules, &args.category);
@@ -646,6 +672,11 @@ mod tests {
     fn parses_all_subcommands() {
         assert!(Cli::try_parse_from(["wolfgate", "ci", "."]).is_ok());
         assert!(Cli::try_parse_from(["wolfgate", "scan", ".", "--format", "github"]).is_ok());
+        assert!(Cli::try_parse_from(["wolfgate", "scan", ".", "--diff", "origin/main"]).is_ok());
+        assert!(Cli::try_parse_from(["wolfgate", "scan", ".", "--staged"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["wolfgate", "scan", ".", "--diff", "HEAD", "--staged"]).is_err()
+        );
         assert!(Cli::try_parse_from(["wolfgate", "ci", ".", "--format", "markdown"]).is_ok());
         assert!(Cli::try_parse_from(["wolfgate", "db", "update"]).is_ok());
         assert!(Cli::try_parse_from(["wolfgate", "baseline", "save", "."]).is_ok());

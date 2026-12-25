@@ -33,6 +33,8 @@ wolfgate scan . --baseline .wolfgate-baseline.json --fail-on high
 wolfgate scan . --category db --skip-rule DB-001
 wolfgate scan . --format github
 wolfgate scan . --format markdown
+wolfgate scan . --staged
+wolfgate scan . --diff origin/main
 wolfgate ci . --format sarif --output ci.sarif
 wolfgate db update
 wolfgate baseline save . --exclude "tests/fixtures/**"
@@ -78,7 +80,7 @@ Install and run WolfGate locally against this repository:
 
 ## Status
 
-Phases 1–3 are complete (core scanners, offline CI/CD engine, baseline diff, SARIF 2.1.0, pre-commit hook, local Docker/act dry-run, local OSV updater, and optional read-only live URL probe). Phase 4 extensibility is next.
+Phases 1–3.5 are complete (core scanners, offline CI/CD engine, baseline diff, SARIF 2.1.0, GitHub annotations/Markdown, inline ignore directives, multi-language code sinks, Docker Compose/Kubernetes/Terraform IaC, extended lockfile support, git-aware `--diff`/`--staged` scanning, hooks, local Docker/act dry-run, local OSV updater, and optional read-only live URL probe). Phase 4 extensibility and Phase 5 real-world benchmarking are next.
 
 ## License
 

@@ -3,6 +3,7 @@
 use crate::baseline::Baseline;
 use crate::config::{starter_config, Config, CONFIG_FILE_NAME};
 use crate::db_update;
+use crate::llm;
 use crate::model::{ScanReport, Severity};
 use crate::output;
 use crate::probe;
@@ -199,6 +200,18 @@ pub struct ScanArgs {
     /// Directory containing external YAML rules (`.yml`/`.yaml`) or WASM plugins.
     #[arg(long)]
     pub rules_dir: Option<PathBuf>,
+
+    /// Summarize redacted findings using a loopback-only local LLM (Ollama or llama.cpp).
+    #[arg(long)]
+    pub llm_summary: bool,
+
+    /// Loopback URL for the local LLM server (default: Ollama on 127.0.0.1:11434).
+    #[arg(long, default_value = llm::DEFAULT_LLM_URL)]
+    pub llm_url: String,
+
+    /// Local LLM model name to request for `--llm-summary`.
+    #[arg(long, default_value = llm::DEFAULT_LLM_MODEL)]
+    pub llm_model: String,
 }
 
 #[derive(Debug, Args)]
@@ -482,12 +495,33 @@ fn run_scan(args: ScanArgs) -> u8 {
     }
     let report = ScanReport::new(args.path.display().to_string(), findings);
 
-    emit_report(
+    let exit_code = emit_report(
         &report,
         args.format,
         args.output.as_deref(),
         args.fail_on.into(),
-    )
+    );
+
+    if exit_code == EXIT_ERROR {
+        return exit_code;
+    }
+
+    if args.llm_summary {
+        match llm::summarize_findings(
+            &args.llm_url,
+            &args.llm_model,
+            &report.target,
+            &report.findings,
+        ) {
+            Ok(summary) => eprintln!("\nLocal LLM Summary ({}):\n{summary}", args.llm_model),
+            Err(err) => {
+                eprintln!("wolfgate error: {err}");
+                return EXIT_ERROR;
+            }
+        }
+    }
+
+    exit_code
 }
 
 fn run_ci(args: CiArgs) -> u8 {

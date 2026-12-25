@@ -36,6 +36,8 @@ struct CompiledCodeRule {
 /// Scans source files for command injection, unsafe evaluation/deserialization, XSS, and weak ciphers.
 pub struct CodeScanner {
     rules: Vec<CompiledCodeRule>,
+    py_subprocess_start_regex: Regex,
+    py_shell_true_regex: Regex,
 }
 
 impl Default for CodeScanner {
@@ -64,7 +66,16 @@ impl CodeScanner {
                 }
             })
             .collect();
-        Self { rules }
+        let py_subprocess_start_regex =
+            Regex::new(r"\bsubprocess\.(?:call|run|Popen|check_call|check_output)\s*\(")
+                .expect("python subprocess regex must be valid");
+        let py_shell_true_regex =
+            Regex::new(r"\bshell\s*=\s*True\b").expect("python shell=True regex must be valid");
+        Self {
+            rules,
+            py_subprocess_start_regex,
+            py_shell_true_regex,
+        }
     }
 }
 
@@ -90,24 +101,32 @@ impl Scanner for CodeScanner {
         let mut in_block_comment = false;
         let mut previous_code_line = String::new();
 
-        for (idx, raw_line) in content.lines().enumerate() {
-            let code_line = strip_code_comments(raw_line, &ext, &mut in_block_comment);
+        let code_lines: Vec<String> = content
+            .lines()
+            .map(|raw| strip_code_comments(raw, &ext, &mut in_block_comment))
+            .collect();
+
+        for (idx, code_line) in code_lines.iter().enumerate() {
             if code_line.trim().is_empty() {
-                previous_code_line = code_line;
+                previous_code_line = code_line.clone();
                 continue;
             }
 
+            let mut matched_subprocess_on_line = false;
             for rule in &self.rules {
-                for m in rule.regex.find_iter(&code_line) {
+                for m in rule.regex.find_iter(code_line) {
                     if should_skip_match(
                         &rule.id,
                         &ext,
-                        &code_line,
+                        code_line,
                         &previous_code_line,
                         m.start(),
                         m.as_str(),
                     ) {
                         continue;
+                    }
+                    if rule.id == "CODE-001" && m.as_str().contains("subprocess.") {
+                        matched_subprocess_on_line = true;
                     }
                     let (evidence, match_offset) = sanitize_code_match(&rule.id, m.as_str());
                     let column = m.start() + match_offset + 1;
@@ -136,7 +155,39 @@ impl Scanner for CodeScanner {
                     });
                 }
             }
-            previous_code_line = code_line;
+
+            if ext == "py" && !matched_subprocess_on_line {
+                for m in self.py_subprocess_start_regex.find_iter(code_line) {
+                    if has_multiline_shell_true(
+                        &code_lines[idx..],
+                        m.end(),
+                        &self.py_shell_true_regex,
+                    ) {
+                        if let Some(rule) = self.rules.iter().find(|r| r.id == "CODE-001") {
+                            let evidence = m.as_str().to_string();
+                            let column = m.start() + 1;
+                            let snippet = format!("{}:{column}", code_line.trim());
+                            let fingerprint = compute_fingerprint(&rule.id, &file_str, &snippet);
+                            findings.push(Finding {
+                                id: rule.id.clone(),
+                                fingerprint,
+                                category: rule.category.clone(),
+                                severity: rule.severity,
+                                title: rule.title.clone(),
+                                description: rule.description.clone(),
+                                remediation: rule.remediation.clone(),
+                                evidence,
+                                location: Location {
+                                    file: file_str.clone(),
+                                    line: Some(idx + 1),
+                                    column: Some(column),
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+            previous_code_line = code_line.clone();
         }
 
         findings
@@ -228,12 +279,14 @@ fn should_skip_match(
                 .is_some_and(|rest| rest.trim_start().starts_with('('));
             if is_eval_call {
                 let before = code_line[..match_start].trim_end();
-                if before.ends_with('.') {
+                if before.trim_end_matches('$').ends_with('.') {
                     return true;
                 }
             }
-            let is_yaml_load = candidate.starts_with("yaml.");
-            is_yaml_load && code_line.to_ascii_lowercase().contains("safeloader")
+            if candidate.starts_with("yaml.load") {
+                return ext != "py" || code_line.to_ascii_lowercase().contains("safeloader");
+            }
+            false
         }
         "CODE-003" => {
             let lower_match = matched.to_ascii_lowercase();
@@ -246,6 +299,62 @@ fn should_skip_match(
         }
         _ => false,
     }
+}
+
+/// Looks ahead up to 6 lines from a Python `subprocess.*(` call to see if `shell=True`
+/// appears before the matching `)`. Only checks continuation lines (`offset > 0`) because
+/// single-line `shell=True` calls are already matched by the `CODE-001` regex rule.
+fn has_multiline_shell_true(window: &[String], start_col: usize, shell_true_regex: &Regex) -> bool {
+    let mut depth: i32 = 1;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+
+    for (offset, line) in window.iter().take(6).enumerate() {
+        let slice = if offset == 0 {
+            &line[start_col..]
+        } else {
+            line.as_str()
+        };
+        let mut call_part = String::new();
+        for ch in slice.chars() {
+            if let Some(q) = quote {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == q {
+                    quote = None;
+                }
+                call_part.push(ch);
+                continue;
+            }
+            match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    call_part.push(ch);
+                }
+                '(' => {
+                    depth += 1;
+                    call_part.push(ch);
+                }
+                ')' => {
+                    depth -= 1;
+                    if depth <= 0 {
+                        break;
+                    }
+                    call_part.push(ch);
+                }
+                _ => call_part.push(ch),
+            }
+        }
+        if offset > 0 && shell_true_regex.is_match(&call_part) {
+            return true;
+        }
+        if depth <= 0 {
+            return false;
+        }
+    }
+    false
 }
 
 fn has_dompurify_sanitize(line: &str) -> bool {
@@ -544,5 +653,33 @@ mod tests {
                 .count(),
             1
         );
+
+        let py_multiline_vuln =
+            "if ok(): subprocess.Popen(\n    \"echo :)\",\n    shell=True,\n)\n"; // wolfgate:ignore CODE-001
+        assert_eq!(
+            scanner
+                .scan_file(Path::new("app/run.py"), py_multiline_vuln)
+                .iter()
+                .filter(|f| f.id == "CODE-001")
+                .count(),
+            1
+        );
+
+        let py_multiline_second =
+            "subprocess.run(a); subprocess.Popen(\n    cmd,\n    shell=True,\n)\n"; // wolfgate:ignore CODE-001
+        assert_eq!(
+            scanner
+                .scan_file(Path::new("app/run2.py"), py_multiline_second)
+                .iter()
+                .filter(|f| f.id == "CODE-001")
+                .count(),
+            1
+        );
+
+        let py_multiline_safe =
+            "subprocess.run(\n    cmd\n); other(shell=True)\nwrap(subprocess.run(cmd),\n    shell=True)\n"; // wolfgate:ignore CODE-001
+        assert!(scanner
+            .scan_file(Path::new("app/safe.py"), py_multiline_safe)
+            .is_empty());
     }
 }

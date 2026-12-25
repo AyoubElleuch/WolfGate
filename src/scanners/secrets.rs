@@ -199,12 +199,24 @@ fn is_high_entropy_secret(value: &str) -> bool {
         return false;
     }
 
+    if is_screaming_snake_case(value) {
+        return false;
+    }
+
     let lower = value.to_ascii_lowercase();
     if PLACEHOLDER_TOKENS.iter().any(|tok| lower.contains(tok)) {
         return false;
     }
 
     shannon_entropy(value) >= MIN_SHANNON_ENTROPY
+}
+
+fn is_screaming_snake_case(value: &str) -> bool {
+    value.contains('_')
+        && value.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
 #[cfg(test)]

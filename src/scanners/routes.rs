@@ -132,7 +132,7 @@ impl RouteGuardScanner {
             )
             .expect("laravel inline middleware regex must be valid"),
             auth_guard_regex: Regex::new(
-                r"(?i)(?:\b(?:require_?auth|authenticate(?:d)?|auth_?middleware|auth_?guard|with_?auth|check_?auth|is_?authenticated|verify_?token|verify_?jwt|jwt_?required|jwt_?auth|login_?required|permission_?required|requires_?auth|requires_?role|get_?server_?session|get_?session|get_?current_?user|current_?user|get_?user|require_?user|require_?admin|require_?role|check_?role|protect|auth_?required|validate_?token|session_?auth|api_?key_?auth|authorization|x-api-key)\b|Security\s*\(|Depends\s*\([^)]*(?:auth|user|token|session|perm)|\bauth\s*\(\s*\))",
+                r"(?i)(?:\b(?:require_?(?:auth|access|session|admin|user|role)|require(?:_|[a-ce-z])[a-z0-9_]*(?:auth|access|session|admin|user|role)[a-z0-9_]*|authenticate(?:d)?|auth_?middleware|auth_?guard|with_?auth|check_?auth|is_?authenticated|get_?authenticated[a-z0-9_]*|verify_?[a-z0-9_]*auth[a-z0-9_]*|verify_?token|verify_?jwt|jwt_?required|jwt_?auth|login_?required|permission_?required|requires_?auth|requires_?role|get_?server_?session|get_?session|get_?current_?user|current_?user|get_?user|check_?role|protect|auth_?required|validate_?token|session_?auth|api_?key_?auth|authorization|x-api-key)\b|Security\s*\(|Depends\s*\([^)]*(?:auth|user|token|session|perm)|\bauth\s*\(\s*\))",
             )
             .expect("auth guard regex must be valid"),
             file_guard_regex: Regex::new(

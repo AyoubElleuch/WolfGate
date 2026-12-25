@@ -98,6 +98,7 @@ impl Scanner for ApiScanner {
         }
 
         let mut findings = Vec::new();
+        let skip_plain_http = is_localization_json(&file_str);
 
         for (idx, line) in content.lines().enumerate() {
             let line_num = idx + 1;
@@ -131,45 +132,47 @@ impl Scanner for ApiScanner {
                 }
             }
 
-            for caps in self.plain_http_regex.captures_iter(line) {
-                let Some(full_match) = caps.get(0) else {
-                    continue;
-                };
-                let Some(host_and_path) = caps.get(1) else {
-                    continue;
-                };
-                let host = host_and_path
-                    .as_str()
-                    .split(['/', ':'])
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
+            if !skip_plain_http {
+                for caps in self.plain_http_regex.captures_iter(line) {
+                    let Some(full_match) = caps.get(0) else {
+                        continue;
+                    };
+                    let Some(host_and_path) = caps.get(1) else {
+                        continue;
+                    };
+                    let host = host_and_path
+                        .as_str()
+                        .split(['/', ':'])
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
 
-                if is_safe_http_host(&host) {
-                    continue;
+                    if is_safe_http_host(&host) {
+                        continue;
+                    }
+
+                    let evidence = full_match.as_str().to_string();
+                    let fingerprint = compute_fingerprint("API-001", &file_str, &evidence);
+                    findings.push(Finding {
+                        id: "API-001".to_string(),
+                        fingerprint,
+                        category: "api".to_string(),
+                        severity: Severity::High,
+                        title: "Unencrypted HTTP API endpoint".to_string(),
+                        description: String::from(
+                            "Plain `http://` URL transmits API traffic and credentials without TLS.",
+                        ),
+                        remediation: String::from(
+                            "Switch the endpoint to `https://` and enforce TLS verification.",
+                        ),
+                        evidence,
+                        location: Location {
+                            file: file_str.clone(),
+                            line: Some(line_num),
+                            column: Some(full_match.start() + 1),
+                        },
+                    });
                 }
-
-                let evidence = full_match.as_str().to_string();
-                let fingerprint = compute_fingerprint("API-001", &file_str, &evidence);
-                findings.push(Finding {
-                    id: "API-001".to_string(),
-                    fingerprint,
-                    category: "api".to_string(),
-                    severity: Severity::High,
-                    title: "Unencrypted HTTP API endpoint".to_string(),
-                    description: String::from(
-                        "Plain `http://` URL transmits API traffic and credentials without TLS.",
-                    ),
-                    remediation: String::from(
-                        "Switch the endpoint to `https://` and enforce TLS verification.",
-                    ),
-                    evidence,
-                    location: Location {
-                        file: file_str.clone(),
-                        line: Some(line_num),
-                        column: Some(full_match.start() + 1),
-                    },
-                });
             }
         }
 
@@ -189,6 +192,21 @@ fn is_scannable_file(path: &Path, normalized_path: &str) -> bool {
     };
     let lower = ext.to_ascii_lowercase();
     SCANNABLE_EXTENSIONS.contains(&lower.as_str())
+}
+
+fn is_localization_json(normalized_path: &str) -> bool {
+    let lower = normalized_path.to_ascii_lowercase();
+    if !lower.ends_with(".json") {
+        return false;
+    }
+    [
+        ("i18n/", "/i18n/"),
+        ("locales/", "/locales/"),
+        ("locale/", "/locale/"),
+        ("translations/", "/translations/"),
+    ]
+    .iter()
+    .any(|(prefix, segment)| lower.starts_with(prefix) || lower.contains(segment))
 }
 
 fn is_safe_http_host(host: &str) -> bool {

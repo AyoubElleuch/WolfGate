@@ -13,6 +13,10 @@ AI_README.md
 CLAUDE.md
 AGENTS.md
 
+# Benchmark clones and private benchmark results (never commit)
+.benchmarks/
+benchmarks/private/
+
 # OS and editor junk
 .DS_Store
 Thumbs.db

@@ -474,8 +474,8 @@ fn run_scan(args: ScanArgs) -> u8 {
                 return EXIT_ERROR;
             }
         }
-    } else if args.diff.is_some() {
-        match collect_git_diff_files(&args.path, args.diff.as_deref(), false, &excludes) {
+    } else if let Some(diff_ref) = args.diff.as_deref() {
+        match collect_git_diff_files(&args.path, diff_ref, &excludes) {
             Ok(files) => ScanInput::DiffFiles(files),
             Err(err) => {
                 eprintln!("wolfgate error: {err}");

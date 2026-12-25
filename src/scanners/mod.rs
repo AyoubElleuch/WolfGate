@@ -124,41 +124,35 @@ fn resolve_git_target(root: &Path) -> Result<(PathBuf, PathBuf), String> {
     Ok((canon_repo_root, canon_target))
 }
 
-/// Collects changed or staged files from Git under `root`, skipping symlinks, submodules,
-/// oversized files, and paths matching `excludes`.
+/// Collects changed working-tree files from Git (`git diff <diff_ref>`) under `root`,
+/// skipping symlinks, submodules, oversized files, and paths matching `excludes`.
 ///
 /// Rejects `diff_ref` values that are empty or start with `-`, and returns an error when
 /// `root` is outside a Git repository or `git` fails.
 pub fn collect_git_diff_files(
     root: &Path,
-    diff_ref: Option<&str>,
-    staged: bool,
+    diff_ref: &str,
     excludes: &[String],
 ) -> Result<Vec<PathBuf>, String> {
-    if let Some(reference) = diff_ref {
-        if reference.is_empty() || reference.starts_with('-') {
-            return Err(format!(
-                "invalid --diff ref `{reference}`: must not be empty or start with `-`"
-            ));
-        }
+    if diff_ref.is_empty() || diff_ref.starts_with('-') {
+        return Err(format!(
+            "invalid --diff ref `{diff_ref}`: must not be empty or start with `-`"
+        ));
     }
 
     let (canon_repo_root, canon_target) = resolve_git_target(root)?;
 
-    let mut diff_cmd = Command::new("git");
-    diff_cmd.arg("-C").arg(&canon_repo_root).args([
-        "diff",
-        "--name-only",
-        "-z",
-        "--diff-filter=ACMR",
-    ]);
-    if staged {
-        diff_cmd.arg("--cached");
-    } else if let Some(reference) = diff_ref {
-        diff_cmd.arg(reference).arg("--");
-    }
-
-    let diff_output = diff_cmd
+    let diff_output = Command::new("git")
+        .arg("-C")
+        .arg(&canon_repo_root)
+        .args([
+            "diff",
+            "--name-only",
+            "-z",
+            "--diff-filter=ACMR",
+            diff_ref,
+            "--",
+        ])
         .output()
         .map_err(|err| format!("failed to run git diff: {err}"))?;
     if !diff_output.status.success() {
@@ -237,7 +231,8 @@ pub fn collect_git_staged_blobs(
             "--raw",
             "-z",
             "--no-renames",
-            "--diff-filter=AM",
+            "--no-abbrev",
+            "--diff-filter=AMT",
         ])
         .output()
         .map_err(|err| format!("failed to run git diff --cached: {err}"))?;
@@ -246,6 +241,7 @@ pub fn collect_git_staged_blobs(
         return Err(format!("git diff --cached failed: {}", stderr.trim()));
     }
 
+    let target_is_file = canon_target.is_file();
     let mut entries: Vec<(PathBuf, String)> = Vec::new();
     let mut parts = diff_output.stdout.split(|&b| b == 0);
     while let Some(meta_bytes) = parts.next() {
@@ -277,10 +273,11 @@ pub fn collect_git_staged_blobs(
             continue;
         }
 
-        let display_path = if canon_target.is_file() {
+        let display_path = if target_is_file {
             if git_rel != target_rel_slash {
                 continue;
             }
+            // Explicit single-file targets bypass directory exclude globs (matches full scan).
             root.to_path_buf()
         } else {
             let rel_to_target = if target_rel_slash.is_empty() {
@@ -371,6 +368,13 @@ fn read_git_blobs_batch(
             read_err = Some(format!("unexpected git cat-file header: `{trimmed}`"));
             break;
         }
+        if !parts[0].eq_ignore_ascii_case(expected_oid) {
+            read_err = Some(format!(
+                "git cat-file OID mismatch: expected `{expected_oid}`, got `{}`",
+                parts[0]
+            ));
+            break;
+        }
         let obj_type = parts[1];
         let Ok(size) = parts[2].parse::<u64>() else {
             read_err = Some(format!("invalid git blob size in header: `{trimmed}`"));
@@ -423,8 +427,10 @@ fn read_git_blobs_batch(
     if let Some(err) = read_err {
         return Err(err);
     }
-    if let Ok(Err(err)) = write_res {
-        return Err(format!("failed to write to git cat-file --batch: {err}"));
+    match write_res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return Err(format!("failed to write to git cat-file --batch: {err}")),
+        Err(_) => return Err("git cat-file --batch writer thread panicked".to_string()),
     }
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

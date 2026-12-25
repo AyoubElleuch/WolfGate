@@ -504,6 +504,25 @@ fn git_diff_and_staged_scan_modes() {
     assert_eq!(subdir_report.findings.len(), 1);
     assert_eq!(subdir_report.findings[0].location.file, "staged.ts");
 
+    // Single-file target: scans only that staged file.
+    let file_target_out = Command::new(bin)
+        .args([
+            "scan",
+            repo.join("sub")
+                .join("staged.ts")
+                .to_str()
+                .expect("utf-8 path"),
+            "--staged",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run wolfgate --staged on single file");
+    assert_eq!(file_target_out.status.code(), Some(1));
+    let file_target_report: ScanReport =
+        serde_json::from_slice(&file_target_out.stdout).expect("valid single-file staged json");
+    assert_eq!(file_target_report.findings.len(), 1);
+
     // Staged-vuln / worktree-clean must still be flagged by `--staged`.
     std::fs::write(
         repo.join("sub").join("staged.ts"),

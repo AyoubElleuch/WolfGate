@@ -13,6 +13,7 @@ use crate::scanners::db::DbScanner;
 use crate::scanners::deps::DepScanner;
 use crate::scanners::docker::DockerScanner;
 use crate::scanners::iac::IacScanner;
+use crate::scanners::manifest::ManifestScanner;
 use crate::scanners::secrets::SecretScanner;
 use crate::scanners::{
     collect_git_diff_files, filter_findings, run_scanners_on_files, run_scanners_with_excludes,
@@ -100,6 +101,16 @@ const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
         "IAC-004",
         "high",
         "Open 0.0.0.0/0 Terraform ingress on sensitive port",
+    ),
+    (
+        "PKG-001",
+        "critical",
+        "Install script pipes to shell or uses HTTP tarball",
+    ),
+    (
+        "PKG-002",
+        "high",
+        "Pip extra-index-url or plaintext HTTP index URL",
     ),
 ];
 
@@ -364,6 +375,7 @@ fn build_scanners(cache_dir: &Path) -> Vec<Box<dyn Scanner>> {
         Box::new(DbScanner::new()),
         Box::new(CodeScanner::new()),
         Box::new(CicdScanner::new()),
+        Box::new(ManifestScanner::new()),
         Box::new(DepScanner::from_cache_dir(cache_dir)),
     ]
 }

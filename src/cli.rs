@@ -42,6 +42,18 @@ const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
     ("GHA-004", "high", "Missing or write-all workflow perms"),
     ("GHA-005", "medium", "Unverified curl/wget piped to shell"),
     ("GHA-006", "high", "Secret interpolated inline in run:"),
+    ("GLCI-001", "medium", "Unpinned GitLab CI container image"),
+    (
+        "GLCI-002",
+        "medium",
+        "Unverified curl/wget piped to shell in GitLab CI",
+    ),
+    ("GLCI-003", "high", "Secret variable echoed in GitLab CI"),
+    (
+        "GLCI-004",
+        "critical",
+        "Untrusted GitLab MR/commit variable in shell",
+    ),
     ("SEC-001", "critical", "Known API key/token prefix"),
     ("SEC-002", "high", "High-entropy secret assignment"),
     ("SEC-003", "high", "Committed private key header"),

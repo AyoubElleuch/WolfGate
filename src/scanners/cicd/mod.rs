@@ -1,6 +1,7 @@
 //! CI/CD workflow discovery and offline security analysis.
 
 pub mod github;
+pub mod gitlab;
 pub mod graph;
 pub mod rules;
 pub mod taint;
@@ -9,12 +10,12 @@ use crate::model::Finding;
 use crate::scanners::Scanner;
 use std::path::Path;
 
-/// Scans GitHub Actions workflows using graph, taint, and YAML policy rules.
+/// Scans GitHub Actions workflows and GitLab CI configs using offline security rules.
 #[derive(Debug, Default)]
 pub struct CicdScanner;
 
 impl CicdScanner {
-    /// Creates a new GitHub Actions CI/CD scanner.
+    /// Creates a new CI/CD scanner for GitHub Actions and GitLab CI.
     pub fn new() -> Self {
         Self
     }
@@ -26,6 +27,10 @@ impl Scanner for CicdScanner {
     }
 
     fn scan_file(&self, path: &Path, content: &str) -> Vec<Finding> {
+        if gitlab::is_gitlab_ci_file(path) {
+            let file_str = path.to_string_lossy().replace('\\', "/");
+            return gitlab::scan_gitlab_ci(&file_str, content);
+        }
         if !is_github_workflow(path) {
             return Vec::new();
         }

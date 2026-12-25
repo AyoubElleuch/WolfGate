@@ -56,7 +56,10 @@ display at 10 errors and 10 warnings per step, so large reports may be truncated
 ```bash
 ./scripts/install-hooks.sh         # Install Git pre-commit hook for staged files
 ./scripts/run-ci-local.sh -n       # Dry-run GitHub Actions locally via Docker + act (dummy secrets only)
+./scripts/package-release.sh v0.1.0 x86_64-unknown-linux-gnu dist
 ```
+
+Pushing a `v*` git tag runs `.github/workflows/release.yml`, which builds Linux (`x86_64`), macOS (`aarch64` and `x86_64`), and Windows (`x86_64`) release archives with a verified `SHA256SUMS.txt` file attached to the GitHub Release.
 
 ### Exit Codes
 

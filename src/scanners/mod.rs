@@ -17,8 +17,9 @@ use crate::model::Finding;
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Maximum file size scanned as text (2 MiB) to avoid reading large blobs.
 const MAX_SCAN_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -84,25 +85,15 @@ pub fn collect_files_with_excludes(root: &Path, excludes: &[String]) -> Vec<Path
     files
 }
 
-/// Collects changed or staged files from Git under `root`, skipping symlinks, submodules,
-/// oversized files, and paths matching `excludes`.
-///
-/// Rejects `diff_ref` values that are empty or start with `-`, and returns an error when
-/// `root` is outside a Git repository or `git` fails.
-pub fn collect_git_diff_files(
-    root: &Path,
-    diff_ref: Option<&str>,
-    staged: bool,
-    excludes: &[String],
-) -> Result<Vec<PathBuf>, String> {
-    if let Some(reference) = diff_ref {
-        if reference.is_empty() || reference.starts_with('-') {
-            return Err(format!(
-                "invalid --diff ref `{reference}`: must not be empty or start with `-`"
-            ));
-        }
-    }
+/// An in-memory UTF-8 file to scan (for example, a Git index blob for `--staged`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InMemoryFile {
+    pub path: PathBuf,
+    pub content: String,
+}
 
+/// Resolves the canonical Git repository root and target path for Git-scoped scans.
+fn resolve_git_target(root: &Path) -> Result<(PathBuf, PathBuf), String> {
     let git_dir = if root.is_file() {
         root.parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -130,6 +121,29 @@ pub fn collect_git_diff_files(
         .map_err(|err| format!("failed to resolve git root `{repo_root_raw}`: {err}"))?;
     let canon_target = fs::canonicalize(root)
         .map_err(|err| format!("failed to resolve target `{}`: {err}", root.display()))?;
+    Ok((canon_repo_root, canon_target))
+}
+
+/// Collects changed or staged files from Git under `root`, skipping symlinks, submodules,
+/// oversized files, and paths matching `excludes`.
+///
+/// Rejects `diff_ref` values that are empty or start with `-`, and returns an error when
+/// `root` is outside a Git repository or `git` fails.
+pub fn collect_git_diff_files(
+    root: &Path,
+    diff_ref: Option<&str>,
+    staged: bool,
+    excludes: &[String],
+) -> Result<Vec<PathBuf>, String> {
+    if let Some(reference) = diff_ref {
+        if reference.is_empty() || reference.starts_with('-') {
+            return Err(format!(
+                "invalid --diff ref `{reference}`: must not be empty or start with `-`"
+            ));
+        }
+    }
+
+    let (canon_repo_root, canon_target) = resolve_git_target(root)?;
 
     let mut diff_cmd = Command::new("git");
     diff_cmd.arg("-C").arg(&canon_repo_root).args([
@@ -197,6 +211,248 @@ pub fn collect_git_diff_files(
     Ok(files)
 }
 
+/// Reads exact staged Git index blobs under `root` via `git cat-file --batch`,
+/// skipping symlinks, submodules, deleted entries, oversized (>2 MiB), binary,
+/// non-UTF-8 files, and paths matching `excludes`.
+pub fn collect_git_staged_blobs(
+    root: &Path,
+    excludes: &[String],
+) -> Result<Vec<InMemoryFile>, String> {
+    let (canon_repo_root, canon_target) = resolve_git_target(root)?;
+    let Ok(target_rel) = canon_target.strip_prefix(&canon_repo_root) else {
+        return Ok(Vec::new());
+    };
+    let target_rel_slash = target_rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+
+    let diff_output = Command::new("git")
+        .arg("-C")
+        .arg(&canon_repo_root)
+        .args([
+            "diff",
+            "--cached",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--diff-filter=AM",
+        ])
+        .output()
+        .map_err(|err| format!("failed to run git diff --cached: {err}"))?;
+    if !diff_output.status.success() {
+        let stderr = String::from_utf8_lossy(&diff_output.stderr);
+        return Err(format!("git diff --cached failed: {}", stderr.trim()));
+    }
+
+    let mut entries: Vec<(PathBuf, String)> = Vec::new();
+    let mut parts = diff_output.stdout.split(|&b| b == 0);
+    while let Some(meta_bytes) = parts.next() {
+        if meta_bytes.is_empty() {
+            continue;
+        }
+        let Some(path_bytes) = parts.next() else {
+            break;
+        };
+        let Ok(meta_str) = std::str::from_utf8(meta_bytes) else {
+            continue;
+        };
+        let Ok(git_rel) = std::str::from_utf8(path_bytes) else {
+            continue;
+        };
+
+        // Raw format: ":<old_mode> <new_mode> <old_oid> <new_oid> <status>"
+        let mut fields = meta_str.split_whitespace();
+        let _old_mode = fields.next();
+        let Some(new_mode) = fields.next() else {
+            continue;
+        };
+        let _old_oid = fields.next();
+        let Some(new_oid) = fields.next() else {
+            continue;
+        };
+        // Keep regular files (100644 / 100755); skip symlinks (120000) and submodules (160000).
+        if new_mode != "100644" && new_mode != "100755" {
+            continue;
+        }
+
+        let display_path = if canon_target.is_file() {
+            if git_rel != target_rel_slash {
+                continue;
+            }
+            root.to_path_buf()
+        } else {
+            let rel_to_target = if target_rel_slash.is_empty() {
+                git_rel
+            } else {
+                let Some(stripped) = git_rel
+                    .strip_prefix(&target_rel_slash)
+                    .and_then(|rest| rest.strip_prefix('/'))
+                else {
+                    continue;
+                };
+                stripped
+            };
+            if !excludes.is_empty() && matches_any_glob(rel_to_target, excludes) {
+                continue;
+            }
+            PathBuf::from(rel_to_target)
+        };
+
+        entries.push((display_path, new_oid.to_string()));
+    }
+
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    read_git_blobs_batch(&canon_repo_root, &entries)
+}
+
+fn read_git_blobs_batch(
+    repo_root: &Path,
+    entries: &[(PathBuf, String)],
+) -> Result<Vec<InMemoryFile>, String> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("failed to spawn git cat-file --batch: {err}"))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "failed to open stdin for git cat-file --batch".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "failed to open stdout for git cat-file --batch".to_string())?;
+
+    let oids: Vec<String> = entries.iter().map(|(_, oid)| oid.clone()).collect();
+    let writer = std::thread::spawn(move || -> io::Result<()> {
+        for oid in oids {
+            writeln!(stdin, "{oid}")?;
+        }
+        stdin.flush()
+    });
+
+    let mut reader = BufReader::new(stdout);
+    let mut files = Vec::new();
+    let mut header = String::new();
+    let mut read_err: Option<String> = None;
+
+    for (display_path, expected_oid) in entries {
+        header.clear();
+        match reader.read_line(&mut header) {
+            Ok(0) => {
+                read_err = Some(format!(
+                    "unexpected EOF from git cat-file --batch while reading `{expected_oid}`"
+                ));
+                break;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                read_err = Some(format!("failed to read git cat-file header: {err}"));
+                break;
+            }
+        }
+
+        let trimmed = header.trim_end_matches(['\r', '\n']);
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() == 2 && parts[1] == "missing" {
+            continue;
+        }
+        if parts.len() < 3 {
+            read_err = Some(format!("unexpected git cat-file header: `{trimmed}`"));
+            break;
+        }
+        let obj_type = parts[1];
+        let Ok(size) = parts[2].parse::<u64>() else {
+            read_err = Some(format!("invalid git blob size in header: `{trimmed}`"));
+            break;
+        };
+
+        // Check blob type and size BEFORE buffering content into memory.
+        if obj_type != "blob" || size > MAX_SCAN_FILE_BYTES {
+            if let Err(err) = io::copy(
+                &mut reader.by_ref().take(size.saturating_add(1)),
+                &mut io::sink(),
+            ) {
+                read_err = Some(format!("failed to skip oversized git blob: {err}"));
+                break;
+            }
+            continue;
+        }
+
+        let mut buf = vec![0u8; size as usize];
+        if let Err(err) = reader.read_exact(&mut buf) {
+            read_err = Some(format!("failed to read git blob `{expected_oid}`: {err}"));
+            break;
+        }
+        let mut nl = [0u8; 1];
+        if let Err(err) = reader.read_exact(&mut nl) {
+            read_err = Some(format!(
+                "failed to read git blob terminator for `{expected_oid}`: {err}"
+            ));
+            break;
+        }
+
+        if buf.contains(&0) {
+            continue;
+        }
+        let Ok(content) = String::from_utf8(buf) else {
+            continue;
+        };
+        files.push(InMemoryFile {
+            path: display_path.clone(),
+            content,
+        });
+    }
+
+    drop(reader);
+    let write_res = writer.join();
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("failed to wait for git cat-file --batch: {err}"))?;
+
+    if let Some(err) = read_err {
+        return Err(err);
+    }
+    if let Ok(Err(err)) = write_res {
+        return Err(format!("failed to write to git cat-file --batch: {err}"));
+    }
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("git cat-file --batch failed: {}", stderr.trim()));
+    }
+
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
+fn scan_content(display_path: &Path, content: &str, scanners: &[Box<dyn Scanner>]) -> Vec<Finding> {
+    let mut file_findings = Vec::new();
+    for scanner in scanners {
+        file_findings.extend(scanner.scan_file(display_path, content));
+    }
+    filter_ignored_findings(content, file_findings)
+}
+
+fn sort_findings(findings: &mut [Finding]) {
+    findings.sort_by(|a, b| {
+        b.severity
+            .cmp(&a.severity)
+            .then_with(|| a.location.file.cmp(&b.location.file))
+            .then_with(|| a.location.line.cmp(&b.location.line))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
 /// Runs all provided scanners in parallel across collected files under `root`.
 pub fn run_scanners(root: &Path, scanners: &[Box<dyn Scanner>]) -> Vec<Finding> {
     run_scanners_with_excludes(root, scanners, &[])
@@ -236,21 +492,25 @@ pub fn run_scanners_on_files(
                 .ok()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(path);
-            let mut file_findings = Vec::new();
-            for scanner in scanners {
-                file_findings.extend(scanner.scan_file(display_path, &content));
-            }
-            filter_ignored_findings(&content, file_findings)
+            scan_content(display_path, &content, scanners)
         })
         .collect();
 
-    findings.sort_by(|a, b| {
-        b.severity
-            .cmp(&a.severity)
-            .then_with(|| a.location.file.cmp(&b.location.file))
-            .then_with(|| a.location.line.cmp(&b.location.line))
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    sort_findings(&mut findings);
+    findings
+}
+
+/// Runs all provided scanners in parallel across in-memory files (such as Git index blobs).
+pub fn run_scanners_on_memory_files(
+    files: &[InMemoryFile],
+    scanners: &[Box<dyn Scanner>],
+) -> Vec<Finding> {
+    let mut findings: Vec<Finding> = files
+        .par_iter()
+        .flat_map_iter(|file| scan_content(&file.path, &file.content, scanners))
+        .collect();
+
+    sort_findings(&mut findings);
     findings
 }
 

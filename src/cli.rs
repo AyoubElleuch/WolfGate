@@ -76,6 +76,16 @@ const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
         "high",
         "Risky Kubernetes runtime or wildcard RBAC",
     ),
+    (
+        "IAC-003",
+        "high",
+        "Public S3 ACL or unencrypted Terraform storage",
+    ),
+    (
+        "IAC-004",
+        "high",
+        "Open 0.0.0.0/0 Terraform ingress on sensitive port",
+    ),
 ];
 
 /// WolfGate offline-first security scanner CLI.

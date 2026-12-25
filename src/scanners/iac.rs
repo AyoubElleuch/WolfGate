@@ -1,11 +1,13 @@
-//! Static Infrastructure-as-Code scanner for Docker Compose and Kubernetes manifests.
+//! Static Infrastructure-as-Code scanner for Docker Compose, Kubernetes, and Terraform.
 
 use crate::model::{compute_fingerprint, Finding, Location, Severity};
 use crate::scanners::Scanner;
 use regex::Regex;
 use std::path::Path;
 
-/// Scans Docker Compose and Kubernetes YAML manifests for risky runtime and RBAC settings.
+const SENSITIVE_INGRESS_PORTS: &[i32] = &[22, 3389, 1433, 3306, 5432, 6379, 27017];
+
+/// Scans Docker Compose, Kubernetes YAML manifests, and Terraform `.tf` files for security risks.
 pub struct IacScanner {
     privileged_regex: Regex,
     network_mode_host_regex: Regex,
@@ -15,6 +17,13 @@ pub struct IacScanner {
     host_pid_regex: Regex,
     rbac_inline_wildcard_regex: Regex,
     rbac_list_key_regex: Regex,
+    tf_public_acl_regex: Regex,
+    tf_unencrypted_storage_regex: Regex,
+    tf_ingress_block_regex: Regex,
+    tf_sg_rule_block_regex: Regex,
+    tf_rule_type_regex: Regex,
+    tf_port_regex: Regex,
+    tf_open_cidr_regex: Regex,
 }
 
 impl Default for IacScanner {
@@ -47,6 +56,24 @@ impl IacScanner {
                 r"(?i)^\s*(?:-\s+)?(?:apiGroups|resources|verbs)\s*:\s*$",
             )
             .expect("rbac list key regex must be valid"),
+            tf_public_acl_regex: Regex::new(
+                r#"(?i)^\s*acl\s*=\s*"(?:public-read|public-read-write|authenticated-read)""#,
+            )
+            .expect("tf public acl regex must be valid"),
+            tf_unencrypted_storage_regex: Regex::new(r"(?i)^\s*storage_encrypted\s*=\s*false\b")
+                .expect("tf storage_encrypted regex must be valid"),
+            tf_ingress_block_regex: Regex::new(r"^\s*ingress\s*\{")
+                .expect("tf ingress block regex must be valid"),
+            tf_sg_rule_block_regex: Regex::new(
+                r#"^\s*resource\s+"aws_security_group_rule"\s+"[^"]+"\s*\{"#,
+            )
+            .expect("tf sg rule block regex must be valid"),
+            tf_rule_type_regex: Regex::new(r#"(?i)^\s*type\s*=\s*"(ingress|egress)""#)
+                .expect("tf rule type regex must be valid"),
+            tf_port_regex: Regex::new(r"^\s*(from_port|to_port)\s*=\s*(-?\d+)\b")
+                .expect("tf port regex must be valid"),
+            tf_open_cidr_regex: Regex::new(r#""(?:0\.0\.0\.0/0|::/0)""#)
+                .expect("tf open cidr regex must be valid"),
         }
     }
 
@@ -234,6 +261,149 @@ impl IacScanner {
             }
         }
     }
+
+    fn scan_terraform(&self, file_str: &str, content: &str) -> Vec<Finding> {
+        let mut findings = Vec::new();
+        let mut in_block_comment = false;
+        let mut brace_depth: usize = 0;
+        let mut active_block: Option<TfIngressBlock> = None;
+
+        for (idx, raw_line) in content.lines().enumerate() {
+            let line_num = idx + 1;
+            let cleaned = strip_hcl_comments(raw_line, &mut in_block_comment);
+            let trimmed = cleaned.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            if self.tf_public_acl_regex.is_match(&cleaned) {
+                findings.push(make_finding(
+                    "IAC-003",
+                    file_str,
+                    line_num,
+                    "Public S3 bucket ACL in Terraform",
+                    "Setting a public S3 ACL exposes bucket contents to the internet or all AWS accounts.",
+                    "Use `acl = \"private\"` and enable `aws_s3_bucket_public_access_block`.",
+                    trimmed,
+                ));
+            } else if self.tf_unencrypted_storage_regex.is_match(&cleaned) {
+                findings.push(make_finding(
+                    "IAC-003",
+                    file_str,
+                    line_num,
+                    "Unencrypted Terraform storage resource",
+                    "`storage_encrypted = false` leaves database or volume data unencrypted at rest.",
+                    "Set `storage_encrypted = true` and configure a KMS key if required.",
+                    trimmed,
+                ));
+            }
+
+            let depth_before = brace_depth;
+            if active_block.is_none() {
+                if self.tf_ingress_block_regex.is_match(&cleaned) {
+                    active_block = Some(TfIngressBlock::new(false, depth_before));
+                } else if self.tf_sg_rule_block_regex.is_match(&cleaned) {
+                    active_block = Some(TfIngressBlock::new(true, depth_before));
+                }
+            }
+
+            if let Some(block) = active_block.as_mut() {
+                if let Some(caps) = self.tf_rule_type_regex.captures(&cleaned) {
+                    if let Some(rule_type) = caps.get(1) {
+                        block.rule_type = Some(rule_type.as_str().to_ascii_lowercase());
+                    }
+                }
+                if let Some(caps) = self.tf_port_regex.captures(&cleaned) {
+                    if let (Some(field), Some(val)) = (caps.get(1), caps.get(2)) {
+                        if let Ok(port) = val.as_str().parse::<i32>() {
+                            if field.as_str() == "from_port" {
+                                block.from_port = Some(port);
+                            } else {
+                                block.to_port = Some(port);
+                            }
+                        }
+                    }
+                }
+                if block.open_cidr_line.is_none() && self.tf_open_cidr_regex.is_match(&cleaned) {
+                    block.open_cidr_line = Some((line_num, trimmed.to_string()));
+                }
+            }
+
+            let (opens, closes) = count_hcl_braces(&cleaned);
+            brace_depth = brace_depth.saturating_add(opens).saturating_sub(closes);
+
+            if active_block
+                .as_ref()
+                .is_some_and(|block| brace_depth <= block.start_depth)
+            {
+                if let Some(block) = active_block.take() {
+                    if block.is_open_sensitive_ingress() {
+                        if let Some((cidr_line, evidence)) = block.open_cidr_line {
+                            findings.push(make_finding(
+                                "IAC-004",
+                                file_str,
+                                cidr_line,
+                                "Open 0.0.0.0/0 ingress on sensitive port in Terraform",
+                                "Allowing unrestricted internet ingress on SSH, RDP, or database ports exposes administrative services.",
+                                "Restrict `cidr_blocks` to trusted office/VPN CIDRs or private security groups.",
+                                &evidence,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        findings
+    }
+}
+
+struct TfIngressBlock {
+    is_standalone_rule: bool,
+    start_depth: usize,
+    rule_type: Option<String>,
+    from_port: Option<i32>,
+    to_port: Option<i32>,
+    open_cidr_line: Option<(usize, String)>,
+}
+
+impl TfIngressBlock {
+    fn new(is_standalone_rule: bool, start_depth: usize) -> Self {
+        Self {
+            is_standalone_rule,
+            start_depth,
+            rule_type: None,
+            from_port: None,
+            to_port: None,
+            open_cidr_line: None,
+        }
+    }
+
+    fn is_open_sensitive_ingress(&self) -> bool {
+        let is_ingress = !self.is_standalone_rule
+            || self
+                .rule_type
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("ingress"));
+        is_ingress
+            && self.open_cidr_line.is_some()
+            && ports_expose_sensitive_service(self.from_port, self.to_port)
+    }
+}
+
+fn ports_expose_sensitive_service(from_port: Option<i32>, to_port: Option<i32>) -> bool {
+    if from_port == Some(0) && to_port == Some(0) {
+        return true;
+    }
+    let (Some(start), Some(end)) = (from_port.or(to_port), to_port.or(from_port)) else {
+        return false;
+    };
+    if start > end {
+        return false;
+    }
+    SENSITIVE_INGRESS_PORTS
+        .iter()
+        .any(|&port| port >= start && port <= end)
 }
 
 impl Scanner for IacScanner {
@@ -249,14 +419,16 @@ impl Scanner for IacScanner {
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             return Vec::new();
         };
-        if !matches!(ext.to_ascii_lowercase().as_str(), "yml" | "yaml") {
-            return Vec::new();
-        }
-
-        if is_compose_file(path) {
-            self.scan_compose(&file_str, content)
-        } else {
-            self.scan_kubernetes(&file_str, content)
+        match ext.to_ascii_lowercase().as_str() {
+            "yml" | "yaml" => {
+                if is_compose_file(path) {
+                    self.scan_compose(&file_str, content)
+                } else {
+                    self.scan_kubernetes(&file_str, content)
+                }
+            }
+            "tf" => self.scan_terraform(&file_str, content),
+            _ => Vec::new(),
         }
     }
 }
@@ -333,6 +505,82 @@ fn strip_yaml_comment(line: &str) -> &str {
         prev_space = ch.is_whitespace();
     }
     line
+}
+
+fn strip_hcl_comments(line: &str, in_block_comment: &mut bool) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    let mut in_string = false;
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if *in_block_comment {
+            if ch == '*' && chars.get(i + 1) == Some(&'/') {
+                *in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_string {
+            out.push(ch);
+            i += 1;
+            if ch == '\\' {
+                if let Some(&next) = chars.get(i) {
+                    out.push(next);
+                    i += 1;
+                }
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '/' && chars.get(i + 1) == Some(&'*') {
+            *in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if ch == '#' || (ch == '/' && chars.get(i + 1) == Some(&'/')) {
+            break;
+        }
+        if ch == '"' {
+            in_string = true;
+        }
+        out.push(ch);
+        i += 1;
+    }
+
+    out
+}
+
+fn count_hcl_braces(line: &str) -> (usize, usize) {
+    let mut opens = 0usize;
+    let mut closes = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for ch in line.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => opens += 1,
+            '}' => closes += 1,
+            _ => {}
+        }
+    }
+
+    (opens, closes)
 }
 
 #[cfg(test)]
@@ -441,5 +689,73 @@ spec:
         assert!(scanner
             .scan_file(Path::new("config/settings.yml"), non_k8s_yaml)
             .is_empty());
+    }
+
+    #[test]
+    fn flags_terraform_storage_and_sensitive_ingress_while_ignoring_egress_and_web_ports() {
+        let scanner = IacScanner::new();
+        let tf = r#"
+resource "aws_s3_bucket_acl" "public" {
+  bucket = "demo"
+  acl    = "public-read"
+}
+
+resource "aws_db_instance" "main" {
+  engine            = "postgres"
+  storage_encrypted = false
+}
+
+resource "aws_security_group" "web_and_admin" {
+  ingress {
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  ingress {
+    from_port   = 80
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+resource "aws_security_group_rule" "db_open" {
+  type        = "ingress"
+  from_port   = 5432
+  to_port     = 5432
+  protocol    = "tcp"
+  cidr_blocks = [
+    "0.0.0.0/0",
+  ]
+}
+
+resource "aws_security_group_rule" "db_egress" {
+  type        = "egress"
+  from_port   = 5432
+  to_port     = 5432
+  cidr_blocks = ["0.0.0.0/0"]
+}
+
+# storage_encrypted = false
+/* acl = "public-read-write" */
+"#;
+        let findings = scanner.scan_file(Path::new("infra/main.tf"), tf);
+        let iac3: Vec<_> = findings.iter().filter(|f| f.id == "IAC-003").collect();
+        let iac4: Vec<_> = findings.iter().filter(|f| f.id == "IAC-004").collect();
+        assert_eq!(iac3.len(), 2);
+        assert_eq!(iac4.len(), 2);
+        assert_eq!(iac3[0].location.line, Some(4));
+        assert_eq!(iac3[1].location.line, Some(9));
+        assert_eq!(iac4[0].location.line, Some(17));
+        assert_eq!(iac4[1].location.line, Some(41));
     }
 }

@@ -61,6 +61,23 @@ display at 10 errors and 10 warnings per step, so large reports may be truncated
 
 Pushing a `v*` git tag runs `.github/workflows/release.yml`, which builds Linux (`x86_64`), macOS (`aarch64` and `x86_64`), and Windows (`x86_64`) release archives with a verified `SHA256SUMS.txt` file attached to the GitHub Release.
 
+### Reusable GitHub Action
+
+Use `action.yml` in a workflow (pin the action to a full 40-character commit SHA and set a pinned `version` tag):
+
+```yaml
+- name: Run WolfGate
+  uses: AyoubElleuch/WolfGate@<40-char-commit-sha>
+  with:
+    version: v0.1.0
+    format: github
+    fail-on: high
+    exclude: |
+      tests/fixtures/**
+```
+
+The action downloads the matching release archive, verifies its SHA-256 checksum against `SHA256SUMS.txt`, and runs `wolfgate scan`. Optional inputs: `path`, `baseline`, and `output`.
+
 ### Exit Codes
 
 - `0` — Clean (no findings at or above `--fail-on`, default `high`).

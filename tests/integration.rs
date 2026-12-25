@@ -487,6 +487,121 @@ fn git_diff_and_staged_scan_modes() {
     assert_eq!(diff_report.findings.len(), 1);
     assert_eq!(diff_report.findings[0].location.file, "sub/staged.ts");
 
+    // Subdirectory target: only scans staged files under `sub/` with `sub/`-relative path.
+    let subdir_out = Command::new(bin)
+        .args([
+            "scan",
+            repo.join("sub").to_str().expect("utf-8 path"),
+            "--staged",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run wolfgate --staged on subdir");
+    assert_eq!(subdir_out.status.code(), Some(1));
+    let subdir_report: ScanReport =
+        serde_json::from_slice(&subdir_out.stdout).expect("valid subdir staged json");
+    assert_eq!(subdir_report.findings.len(), 1);
+    assert_eq!(subdir_report.findings[0].location.file, "staged.ts");
+
+    // Single-file target: scans only that staged file.
+    let file_target_out = Command::new(bin)
+        .args([
+            "scan",
+            repo.join("sub")
+                .join("staged.ts")
+                .to_str()
+                .expect("utf-8 path"),
+            "--staged",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run wolfgate --staged on single file");
+    assert_eq!(file_target_out.status.code(), Some(1));
+    let file_target_report: ScanReport =
+        serde_json::from_slice(&file_target_out.stdout).expect("valid single-file staged json");
+    assert_eq!(file_target_report.findings.len(), 1);
+
+    // Staged-vuln / worktree-clean must still be flagged by `--staged`.
+    std::fs::write(
+        repo.join("sub").join("staged.ts"),
+        "export const safe = \"https://api.production.acme.io/v1\";\n",
+    )
+    .expect("clean worktree copy of staged.ts");
+    let staged_vuln_wt_clean = Command::new(bin)
+        .args([
+            "scan",
+            repo.to_str().expect("utf-8 path"),
+            "--staged",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run wolfgate --staged after cleaning worktree");
+    assert_eq!(staged_vuln_wt_clean.status.code(), Some(1));
+    let wt_clean_report: ScanReport =
+        serde_json::from_slice(&staged_vuln_wt_clean.stdout).expect("valid json");
+    assert_eq!(wt_clean_report.findings.len(), 1);
+    assert_eq!(wt_clean_report.findings[0].location.file, "sub/staged.ts");
+
+    // Reverse: staged-clean / worktree-vuln must be clean under `--staged`,
+    // while `--diff HEAD` keeps worktree semantics and flags it.
+    run_git(&["add", "sub/staged.ts"]);
+    std::fs::write(
+        repo.join("sub").join("staged.ts"),
+        "const url = \"http://api.production.acme.io/v1\";\n", // wolfgate:ignore API-001
+    )
+    .expect("re-introduce vuln in worktree only");
+    let staged_clean_wt_vuln = Command::new(bin)
+        .args([
+            "scan",
+            repo.to_str().expect("utf-8 path"),
+            "--staged",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run wolfgate --staged on clean index with vuln worktree");
+    assert_eq!(staged_clean_wt_vuln.status.code(), Some(0));
+    let diff_wt_vuln = Command::new(bin)
+        .args([
+            "scan",
+            repo.to_str().expect("utf-8 path"),
+            "--diff",
+            "HEAD",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run wolfgate --diff HEAD on vuln worktree");
+    assert_eq!(diff_wt_vuln.status.code(), Some(1));
+
+    // Binary and oversized (>2 MiB) staged blobs are skipped cleanly without errors.
+    std::fs::write(
+        repo.join("binary.dat"),
+        b"http://api.production.acme.io/v1\x00binary", // wolfgate:ignore API-001
+    )
+    .expect("write binary blob");
+    let mut oversized = String::from("const url = \"http://api.production.acme.io/v1\";\n"); // wolfgate:ignore API-001
+    oversized.push_str(&"a".repeat(2 * 1024 * 1024 + 64));
+    std::fs::write(repo.join("huge.ts"), oversized).expect("write oversized file");
+    run_git(&["add", "binary.dat", "huge.ts"]);
+    let bin_and_huge = Command::new(bin)
+        .args([
+            "scan",
+            repo.to_str().expect("utf-8 path"),
+            "--staged",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run wolfgate --staged on binary and oversized blobs");
+    assert_eq!(bin_and_huge.status.code(), Some(0));
+    let bin_and_huge_report: ScanReport =
+        serde_json::from_slice(&bin_and_huge.stdout).expect("valid json");
+    assert!(bin_and_huge_report.findings.is_empty());
+
     let _ = std::fs::remove_dir_all(&base);
 }
 

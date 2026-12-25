@@ -18,8 +18,8 @@ use crate::scanners::iac::IacScanner;
 use crate::scanners::manifest::ManifestScanner;
 use crate::scanners::secrets::SecretScanner;
 use crate::scanners::{
-    collect_git_diff_files, filter_findings, run_scanners_on_files, run_scanners_with_excludes,
-    Scanner,
+    collect_git_diff_files, collect_git_staged_blobs, filter_findings, run_scanners_on_files,
+    run_scanners_on_memory_files, run_scanners_with_excludes, InMemoryFile, Scanner,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::fs;
@@ -460,16 +460,30 @@ fn run_scan(args: ScanArgs) -> u8 {
     let mut excludes = config.exclude.clone();
     excludes.extend(args.exclude);
 
-    let git_files = if args.staged || args.diff.is_some() {
-        match collect_git_diff_files(&args.path, args.diff.as_deref(), args.staged, &excludes) {
-            Ok(files) => Some(files),
+    enum ScanInput {
+        Full,
+        DiffFiles(Vec<PathBuf>),
+        StagedBlobs(Vec<InMemoryFile>),
+    }
+
+    let scan_input = if args.staged {
+        match collect_git_staged_blobs(&args.path, &excludes) {
+            Ok(blobs) => ScanInput::StagedBlobs(blobs),
+            Err(err) => {
+                eprintln!("wolfgate error: {err}");
+                return EXIT_ERROR;
+            }
+        }
+    } else if let Some(diff_ref) = args.diff.as_deref() {
+        match collect_git_diff_files(&args.path, diff_ref, &excludes) {
+            Ok(files) => ScanInput::DiffFiles(files),
             Err(err) => {
                 eprintln!("wolfgate error: {err}");
                 return EXIT_ERROR;
             }
         }
     } else {
-        None
+        ScanInput::Full
     };
 
     let rules_dir = args.rules_dir.as_deref().or(config.rules_dir.as_deref());
@@ -483,9 +497,10 @@ fn run_scan(args: ScanArgs) -> u8 {
         }
     }
     let scanners = build_scanners(&cache_dir, rules_dir);
-    let mut findings = match git_files {
-        Some(files) => run_scanners_on_files(&args.path, &files, &scanners),
-        None => run_scanners_with_excludes(&args.path, &scanners, &excludes),
+    let mut findings = match scan_input {
+        ScanInput::Full => run_scanners_with_excludes(&args.path, &scanners, &excludes),
+        ScanInput::DiffFiles(files) => run_scanners_on_files(&args.path, &files, &scanners),
+        ScanInput::StagedBlobs(blobs) => run_scanners_on_memory_files(&blobs, &scanners),
     };
     let mut ignore_rules = config.ignore_rules;
     ignore_rules.extend(args.skip_rule);

@@ -1,5 +1,8 @@
 name: WolfGate Security Scan
 description: Run the WolfGate offline security scanner with SHA-256 verified release binaries.
+branding:
+  icon: shield
+  color: blue
 
 inputs:
   version:

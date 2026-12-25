@@ -49,42 +49,12 @@ if ! WOLFGATE_BIN="$(find_wolfgate)"; then
   exit 1
 fi
 
-TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
-
-STAGED_COUNT=0
-while IFS= read -r -d '' file; do
-  # Skip submodules, symlinks, and non-blob entries.
-  obj_type="$(git cat-file -t ":${file}" 2>/dev/null || true)"
-  if [ "$obj_type" != "blob" ]; then
-    continue
-  fi
-  mode="$(git ls-files --stage -- "$file" | awk 'NR==1 {print $1}')"
-  if [ "$mode" = "120000" ] || [ "$mode" = "160000" ]; then
-    continue
-  fi
-
-  dest="${TMP_DIR}/${file}"
-  mkdir -p "$(dirname "$dest")"
-  git show ":${file}" >"$dest"
-  STAGED_COUNT=$((STAGED_COUNT + 1))
-done < <(git diff --cached --name-only -z --diff-filter=ACMR)
-
-if [ "$STAGED_COUNT" -eq 0 ]; then
-  exit 0
-fi
-
-# Preserve repo config if present so exclude globs apply to staged scans.
-if [ -f "${REPO_ROOT}/.wolfgate.toml" ] && [ ! -f "${TMP_DIR}/.wolfgate.toml" ]; then
-  cp "${REPO_ROOT}/.wolfgate.toml" "${TMP_DIR}/.wolfgate.toml"
-fi
-
-SCAN_ARGS=(scan . --fail-on "${WOLFGATE_FAIL_ON:-high}")
+SCAN_ARGS=(scan "$REPO_ROOT" --staged --fail-on "${WOLFGATE_FAIL_ON:-high}")
 if [ -f "${REPO_ROOT}/.wolfgate-baseline.json" ]; then
   SCAN_ARGS+=(--baseline "${REPO_ROOT}/.wolfgate-baseline.json")
 fi
 
-(cd "$TMP_DIR" && "$WOLFGATE_BIN" "${SCAN_ARGS[@]}")
+"$WOLFGATE_BIN" "${SCAN_ARGS[@]}"
 EOF
 
 chmod +x "$HOOK_PATH"

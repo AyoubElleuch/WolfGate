@@ -472,16 +472,16 @@ fn run_scan(args: ScanArgs) -> u8 {
         None
     };
 
-    if let Some(dir) = args.rules_dir.as_deref() {
+    let rules_dir = args.rules_dir.as_deref().or(config.rules_dir.as_deref());
+    if let Some(dir) = rules_dir {
         if !dir.is_dir() {
             eprintln!(
-                "wolfgate error: --rules-dir does not exist or is not a directory: {}",
+                "wolfgate error: rules directory does not exist or is not a directory: {}",
                 dir.display()
             );
             return EXIT_ERROR;
         }
     }
-    let rules_dir = args.rules_dir.as_deref().or(config.rules_dir.as_deref());
     let scanners = build_scanners(&cache_dir, rules_dir);
     let mut findings = match git_files {
         Some(files) => run_scanners_on_files(&args.path, &files, &scanners),
@@ -514,10 +514,7 @@ fn run_scan(args: ScanArgs) -> u8 {
             &report.findings,
         ) {
             Ok(summary) => eprintln!("\nLocal LLM Summary ({}):\n{summary}", args.llm_model),
-            Err(err) => {
-                eprintln!("wolfgate error: {err}");
-                return EXIT_ERROR;
-            }
+            Err(err) => eprintln!("wolfgate warning: {err}"),
         }
     }
 

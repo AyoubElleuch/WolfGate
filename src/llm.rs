@@ -1,7 +1,7 @@
 //! Optional offline local-LLM summary generator for Ollama and llama.cpp servers.
 //!
 //! Strictly enforces loopback-only endpoints (`localhost`, `127.0.0.1`, `[::1]`) with zero API keys.
-//! Sends only redacted finding metadata, never raw source code.
+//! Sends finding metadata and scanner-redacted evidence (never full source files).
 
 use crate::model::Finding;
 use serde_json::{json, Value};
@@ -87,7 +87,7 @@ fn parse_local_endpoint(raw_url: &str) -> Result<LocalEndpoint, String> {
     };
 
     let clean_path = path_part.trim_end_matches('/');
-    let (path, is_openai_compat) = if clean_path.contains("/v1/chat/completions") {
+    let (path, is_openai_compat) = if clean_path.ends_with("/v1/chat/completions") {
         (clean_path.to_string(), true)
     } else if clean_path.ends_with("/v1") {
         (format!("{clean_path}/chat/completions"), true)
@@ -185,8 +185,12 @@ pub fn summarize_findings(
 
     let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
         .map_err(|err| format!("failed to connect to local LLM at {base_url}: {err}"))?;
-    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
+    if let Err(err) = stream.set_read_timeout(Some(READ_TIMEOUT)) {
+        eprintln!("wolfgate warning: failed to set local LLM read timeout: {err}");
+    }
+    if let Err(err) = stream.set_write_timeout(Some(CONNECT_TIMEOUT)) {
+        eprintln!("wolfgate warning: failed to set local LLM write timeout: {err}");
+    }
 
     let mut raw_request = format!(
         "POST {} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

@@ -185,7 +185,7 @@ fn inspect_wasm_plugin(path: &Path) {
         return;
     }
     eprintln!(
-        "wolfgate warning: WASM plugin {} validated, but sandboxed WASM execution is not enabled in this build",
+        "wolfgate warning: WASM plugin {} header-checked, but sandboxed WASM execution is not enabled in this build",
         path.display()
     );
 }
@@ -226,7 +226,7 @@ impl Scanner for CustomRuleScanner {
                         location: Location {
                             file: file_str.clone(),
                             line: Some(idx + 1),
-                            column: Some(m.start() + 1),
+                            column: Some(line[..m.start()].chars().count() + 1),
                         },
                     });
                 }

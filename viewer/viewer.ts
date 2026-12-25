@@ -74,6 +74,7 @@ interface SarifReport {
 
 const HISTORY_KEY = "wolfgate.viewer.history.v1";
 const MAX_HISTORY = 10;
+const MAX_FILE_BYTES = 50 * 1024 * 1024;
 const SEVERITY_ORDER: Severity[] = ["critical", "high", "medium", "low", "info"];
 
 let currentReport: NormalizedReport | null = null;
@@ -213,8 +214,15 @@ function loadHistory(): NormalizedReport[] {
   try {
     const raw = localStorage.getItem(HISTORY_KEY);
     if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as NormalizedReport[]) : [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is NormalizedReport =>
+        Boolean(item) &&
+        typeof item === "object" &&
+        typeof (item as NormalizedReport).target === "string" &&
+        Array.isArray((item as NormalizedReport).findings),
+    );
   } catch {
     return [];
   }
@@ -403,6 +411,10 @@ function renderReport(): void {
 }
 
 function handleFile(file: File): void {
+  if (file.size > MAX_FILE_BYTES) {
+    showError("Report file is larger than 50 MB and cannot be opened safely in the browser.");
+    return;
+  }
   const reader = new FileReader();
   reader.onload = () => {
     try {
@@ -455,7 +467,11 @@ function init(): void {
   }
 
   clearBtn?.addEventListener("click", () => {
-    localStorage.removeItem(HISTORY_KEY);
+    try {
+      localStorage.removeItem(HISTORY_KEY);
+    } catch {
+      // Ignore storage errors in restricted browser contexts.
+    }
     renderHistory();
   });
 

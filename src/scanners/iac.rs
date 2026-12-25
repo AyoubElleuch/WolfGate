@@ -392,7 +392,7 @@ impl TfIngressBlock {
 }
 
 fn ports_expose_sensitive_service(from_port: Option<i32>, to_port: Option<i32>) -> bool {
-    if from_port == Some(0) && to_port == Some(0) {
+    if (from_port.is_none() && to_port.is_none()) || (from_port == Some(0) && to_port == Some(0)) {
         return true;
     }
     let (Some(start), Some(end)) = (from_port.or(to_port), to_port.or(from_port)) else {
@@ -486,10 +486,19 @@ fn is_yaml_wildcard_item(trimmed: &str) -> bool {
 
 fn strip_yaml_comment(line: &str) -> &str {
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     let mut prev_space = true;
     for (idx, ch) in line.char_indices() {
         if let Some(q) = quote {
-            if ch == q {
+            if q == '"' {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quote = None;
+                }
+            } else if ch == q {
                 quote = None;
             }
             continue;
@@ -745,6 +754,12 @@ resource "aws_security_group_rule" "db_egress" {
   cidr_blocks = ["0.0.0.0/0"]
 }
 
+resource "aws_security_group_rule" "all_ports_open" {
+  type        = "ingress"
+  protocol    = "-1"
+  cidr_blocks = ["0.0.0.0/0"]
+}
+
 # storage_encrypted = false
 /* acl = "public-read-write" */
 "#;
@@ -752,10 +767,15 @@ resource "aws_security_group_rule" "db_egress" {
         let iac3: Vec<_> = findings.iter().filter(|f| f.id == "IAC-003").collect();
         let iac4: Vec<_> = findings.iter().filter(|f| f.id == "IAC-004").collect();
         assert_eq!(iac3.len(), 2);
-        assert_eq!(iac4.len(), 2);
+        assert_eq!(iac4.len(), 3);
         assert_eq!(iac3[0].location.line, Some(4));
         assert_eq!(iac3[1].location.line, Some(9));
         assert_eq!(iac4[0].location.line, Some(17));
         assert_eq!(iac4[1].location.line, Some(41));
+        assert_eq!(iac4[2].location.line, Some(55));
+        assert_eq!(
+            strip_yaml_comment(r#"key: "escaped \" # not comment" # real comment"#).trim_end(),
+            r#"key: "escaped \" # not comment""#
+        );
     }
 }

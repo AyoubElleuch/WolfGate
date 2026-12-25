@@ -16,6 +16,8 @@ pub struct Config {
     pub ignore_rules: Vec<String>,
     #[serde(default)]
     pub osv_cache_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub rules_dir: Option<PathBuf>,
 }
 
 impl Config {
@@ -45,6 +47,11 @@ impl Config {
         match toml::from_str::<Self>(&raw) {
             Ok(mut cfg) => {
                 if let Some(dir) = cfg.osv_cache_dir.as_mut() {
+                    if dir.is_relative() {
+                        *dir = base.join(&*dir);
+                    }
+                }
+                if let Some(dir) = cfg.rules_dir.as_mut() {
                     if dir.is_relative() {
                         *dir = base.join(&*dir);
                     }

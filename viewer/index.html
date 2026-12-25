@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'none'; img-src 'self' data:;"
+    />
+    <title>WolfGate Local Report Viewer</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <h1>WolfGate Report Viewer</h1>
+        <p class="subtitle">Read-only local viewer for JSON and SARIF 2.1.0 reports. Files stay in your browser.</p>
+      </div>
+      <label class="upload-btn" for="report-file">
+        Open report
+        <input id="report-file" type="file" accept=".json,.sarif,application/json" />
+      </label>
+    </header>
+
+    <main class="layout">
+      <aside class="sidebar">
+        <section class="panel">
+          <h2>Filters</h2>
+          <label class="field">
+            <span>Search</span>
+            <input id="search-input" type="search" placeholder="Rule ID, file, or text" />
+          </label>
+          <label class="field">
+            <span>Severity</span>
+            <select id="severity-filter">
+              <option value="all">All severities</option>
+              <option value="critical">Critical</option>
+              <option value="high">High</option>
+              <option value="medium">Medium</option>
+              <option value="low">Low</option>
+              <option value="info">Info</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Category</span>
+            <select id="category-filter">
+              <option value="all">All categories</option>
+            </select>
+          </label>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <h2>History</h2>
+            <button id="clear-history" type="button" class="link-btn">Clear</button>
+          </div>
+          <ul id="history-list" class="history-list">
+            <li class="empty">No saved reports yet.</li>
+          </ul>
+        </section>
+      </aside>
+
+      <section class="content">
+        <div id="dropzone" class="dropzone">
+          Drop a WolfGate <code>.json</code> or <code>.sarif</code> report here, or use <strong>Open report</strong>.
+        </div>
+
+        <div id="report-meta" class="meta hidden"></div>
+        <div id="summary-grid" class="summary-grid hidden"></div>
+        <div id="error-banner" class="error-banner hidden" role="alert"></div>
+        <div id="findings-list" class="findings-list"></div>
+      </section>
+    </main>
+
+    <script type="module" src="./viewer.js"></script>
+  </body>
+</html>

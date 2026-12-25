@@ -32,3 +32,18 @@
 - **Top false-negative root causes (`owasp-pygoat`):**
   - `CODE-001` missed a multi-line `subprocess.Popen(..., shell=True)` call where `shell=True` appears on the line after `subprocess.Popen(`.
   - `DB-004` missed a Python f-string SQL query (`f"SELECT ... {var}"`).
+
+## Calibrated Results
+
+After fixing the top FP/FN root causes (`API-001` localization JSON skip, `AUTH-004` custom auth helper recognition, `CODE-001` shell-free `execFileSync` + multi-line Python `subprocess(..., shell=True)`, `CODE-002` `.$eval`/`.$$eval` + Python-only `yaml.load`, `DB-004` quoted Python f-strings, and `SEC-002` `SCREAMING_SNAKE_CASE` enum skip):
+
+| Repo | TP | FP | FN | Untriaged | Precision | Recall | F1 | FDR | Time (ms) | Leaks | Grade |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| owasp-juice-shop | 44 | 15 | 1 | 0 | 74.6% | 97.8% | 84.6% | 25.4% | 1503 | 0 | Better |
+| owasp-pygoat | 64 | 0 | 0 | 0 | 100.0% | 100.0% | 100.0% | 0.0% | 217 | 0 | Better |
+| bridgecrew-terragoat | 14 | 0 | 0 | 0 | 100.0% | 100.0% | 100.0% | 0.0% | 1064 | 0 | Better |
+| stepsecurity-github-actions-goat | 46 | 0 | 0 | 0 | 100.0% | 100.0% | 100.0% | 0.0% | 29 | 0 | As Expected |
+| **Total** | **168** | **15** | **1** | **0** | **91.8%** | **99.4%** | **95.5%** | **8.2%** | **2813** | **0** | **Better** |
+
+- **Public delta:** Precision **72.3% -> 91.8% (+19.5pp)**, FPs **64 -> 15 (-76.6%)**, Recall **98.8% -> 99.4% (+0.6pp)**, F1 **83.5% -> 95.5% (+12.0pp)**, 0 secret leaks.
+- **Juice Shop FN note:** The 1 remaining `owasp-juice-shop` FN (`CODE-002` in `routes/fileUpload.ts`) previously matched only on `yaml.load` inside a `vm.runInContext(...)` string argument; scoping `yaml.load` to Python eliminates 5 JS `js-yaml` FPs as an intended trade-off.

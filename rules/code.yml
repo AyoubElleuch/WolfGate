@@ -4,7 +4,7 @@
   title: Command injection sink
   description: Code passes arguments to a shell or process execution sink that can execute injected commands.
   remediation: Avoid shell invocation, use argument arrays, and validate or allowlist user-controlled values.
-  pattern: '(?:^|[^.\w>:])exec\s*\(|\bchild_process\.(?:exec|execSync|execFileSync)\s*\(|\b(?:execSync|execFileSync)\s*\(|\bos\.(?:system|popen)\s*\(|\bsubprocess\.(?:call|run|Popen|check_call|check_output)\s*\(.*shell\s*=\s*True|\bexec\.Command\s*\(|\bRuntime\.getRuntime\s*\(\s*\)\.exec\s*\(|\bCommand::new\s*\(\s*["''](?:/bin/)?(?:sh|bash|cmd|powershell)(?:\.exe)?["'']|\b(?:shell_exec|system|passthru|popen|proc_open|IO\.popen|Process\.Start)\s*\('
+  pattern: '(?:^|[^.\w>:])exec\s*\(|\bchild_process\.(?:exec|execSync)\s*\(|\bexecSync\s*\(|\bos\.(?:system|popen)\s*\(|\bsubprocess\.(?:call|run|Popen|check_call|check_output)\s*\(.*shell\s*=\s*True|\bexec\.Command\s*\(|\bRuntime\.getRuntime\s*\(\s*\)\.exec\s*\(|\bCommand::new\s*\(\s*["''](?:/bin/)?(?:sh|bash|cmd|powershell)(?:\.exe)?["'']|\b(?:shell_exec|system|passthru|popen|proc_open|IO\.popen|Process\.Start)\s*\('
 
 - id: CODE-002
   category: code

@@ -489,3 +489,84 @@ fn git_diff_and_staged_scan_modes() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn calibration_regression_fixtures() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("wolfgate_calibration_{nanos}"));
+    std::fs::create_dir_all(root.join("i18n")).expect("create i18n dir");
+    std::fs::create_dir_all(root.join("app/api/items")).expect("create api dir");
+
+    // Clean cases that should produce zero findings after calibration:
+    std::fs::write(
+        root.join("i18n/en.json"),
+        "{\"docs\": \"http://docs.acme.invalid/guide\"}\n", // wolfgate:ignore API-001
+    )
+    .expect("write i18n");
+    std::fs::write(
+        root.join("app/api/items/route.ts"),
+        concat!(
+            "export async function POST(req: Request) {\n",
+            "  const auth = await verifyApiAuth(req, 'items:write');\n",
+            "  if (auth.error) return auth.error;\n",
+            "  return Response.json({ ok: true });\n",
+            "}\n",
+        ),
+    )
+    .expect("write guarded route");
+    std::fs::write(
+        root.join("helper.ts"),
+        concat!(
+            "import { execFileSync } from 'node:child_process';\n",
+            "const out = execFileSync('git', ['status']);\n",
+            "const parsed = yaml.load(rawText);\n",
+            "const nodes = await page.$$eval('a', (els) => els.length);\n",
+            "const resetPasswordStep = 'CONFIRM_RESET_PASSWORD_WITH_CODE';\n",
+        ),
+    )
+    .expect("write clean helper");
+
+    // Vulnerable cases that must be caught (multi-line subprocess + f-string SQL with inner quotes):
+    std::fs::write(
+        root.join("vuln.py"),
+        concat!(
+            "import subprocess\n",
+            "def run(cmd):\n",
+            "    return subprocess.Popen(\n",
+            "        cmd,\n",
+            "        shell=True,\n",
+            "    )\n",
+            "def login(user):\n",
+            "    q = f\"SELECT * FROM users WHERE name='{user}'\"\n",
+            "    return q\n",
+        ),
+    )
+    .expect("write vuln.py");
+
+    let (code, _, report) = run_wolfgate_json(&root);
+    assert_eq!(code, 1);
+    let ids: Vec<(&str, &str)> = report
+        .findings
+        .iter()
+        .map(|f| (f.id.as_str(), f.location.file.as_str()))
+        .collect();
+
+    assert!(
+        ids.contains(&("CODE-001", "vuln.py")),
+        "expected CODE-001: {ids:?}"
+    );
+    assert!(
+        ids.contains(&("DB-004", "vuln.py")),
+        "expected DB-004: {ids:?}"
+    );
+    assert_eq!(
+        ids.len(),
+        2,
+        "expected zero FPs on clean files, got {ids:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

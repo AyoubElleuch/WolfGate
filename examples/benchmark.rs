@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::time::Instant;
 use wolfgate::config::Config;
 use wolfgate::db_update;
@@ -128,7 +128,7 @@ struct RepoResult {
     name: String,
     commit: Option<String>,
     duration_ms: u128,
-    raw_findings: usize,
+    findings_count: usize,
     unique_findings: usize,
     secret_leaks: usize,
     scores: MetricScores,
@@ -141,7 +141,7 @@ struct SuiteScorecard {
     suite: String,
     tool_version: String,
     total_duration_ms: u128,
-    total_raw_findings: usize,
+    total_findings_count: usize,
     total_unique_findings: usize,
     total_secret_leaks: usize,
     aggregate: MetricScores,
@@ -269,6 +269,32 @@ fn count_secret_leaks(
         .len())
 }
 
+fn verify_repo_commit(repo_name: &str, path: &Path, expected: &str) -> Result<(), String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .map_err(|err| format!("failed to run git rev-parse HEAD for `{repo_name}`: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "git rev-parse HEAD failed for `{repo_name}` ({}): {}",
+            path.display(),
+            stderr.trim()
+        ));
+    }
+    let actual = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !actual.eq_ignore_ascii_case(expected.trim()) {
+        return Err(format!(
+            "repo `{repo_name}` commit mismatch: expected {}, found {}",
+            expected.trim(),
+            actual
+        ));
+    }
+    Ok(())
+}
+
 fn evaluate_repo(
     spec: &RepoSpec,
     extra_excludes: &[String],
@@ -281,6 +307,9 @@ fn evaluate_repo(
             spec.name,
             spec.path.display()
         ));
+    }
+    if let Some(expected_commit) = spec.commit.as_deref() {
+        verify_repo_commit(&spec.name, &spec.path, expected_commit)?;
     }
 
     let expected_tps: BTreeSet<FindingKey> = spec
@@ -338,7 +367,7 @@ fn evaluate_repo(
         name: spec.name.clone(),
         commit: spec.commit.clone(),
         duration_ms,
-        raw_findings: findings.len(),
+        findings_count: findings.len(),
         unique_findings: detected_keys.len(),
         secret_leaks,
         scores,
@@ -390,6 +419,9 @@ fn render_markdown(card: &SuiteScorecard) -> String {
         fmt_pct(a.precision), fmt_pct(a.recall), fmt_pct(a.f1), fmt_pct(a.fdr),
         card.total_duration_ms, card.total_secret_leaks, a.overall_grade.as_str()
     );
+    if a.untriaged > 0 {
+        out.push_str("\n_Note: Untriaged findings are excluded from Precision, Recall, and F1._\n");
+    }
     out
 }
 
@@ -426,7 +458,7 @@ fn run(args: Args) -> Result<u8, String> {
         suite: suite.suite,
         tool_version: wolfgate::version().to_string(),
         total_duration_ms: results.iter().map(|r| r.duration_ms).sum(),
-        total_raw_findings: results.iter().map(|r| r.raw_findings).sum(),
+        total_findings_count: results.iter().map(|r| r.findings_count).sum(),
         total_unique_findings: results.iter().map(|r| r.unique_findings).sum(),
         total_secret_leaks: results.iter().map(|r| r.secret_leaks).sum(),
         aggregate: compute_scores(tp, fp, fn_count, untriaged, &suite.expected_bands),

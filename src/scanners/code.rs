@@ -157,7 +157,7 @@ impl Scanner for CodeScanner {
             }
 
             if ext == "py" && !matched_subprocess_on_line {
-                if let Some(m) = self.py_subprocess_start_regex.find(code_line) {
+                for m in self.py_subprocess_start_regex.find_iter(code_line) {
                     if has_multiline_shell_true(
                         &code_lines[idx..],
                         m.end(),
@@ -301,6 +301,9 @@ fn should_skip_match(
     }
 }
 
+/// Looks ahead up to 6 lines from a Python `subprocess.*(` call to see if `shell=True`
+/// appears before the matching `)`. Only checks continuation lines (`offset > 0`) because
+/// single-line `shell=True` calls are already matched by the `CODE-001` regex rule.
 fn has_multiline_shell_true(window: &[String], start_col: usize, shell_true_regex: &Regex) -> bool {
     let mut depth: i32 = 1;
     let mut quote: Option<char> = None;
@@ -656,6 +659,17 @@ mod tests {
         assert_eq!(
             scanner
                 .scan_file(Path::new("app/run.py"), py_multiline_vuln)
+                .iter()
+                .filter(|f| f.id == "CODE-001")
+                .count(),
+            1
+        );
+
+        let py_multiline_second =
+            "subprocess.run(a); subprocess.Popen(\n    cmd,\n    shell=True,\n)\n"; // wolfgate:ignore CODE-001
+        assert_eq!(
+            scanner
+                .scan_file(Path::new("app/run2.py"), py_multiline_second)
                 .iter()
                 .filter(|f| f.id == "CODE-001")
                 .count(),

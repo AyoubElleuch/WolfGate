@@ -27,7 +27,51 @@ const OSV_ECOSYSTEMS: &[(&str, &str)] = &[
     ("Go", "go.json"),
     ("RubyGems", "rubygems.json"),
     ("Packagist", "packagist.json"),
+    ("Maven", "maven.json"),
+    ("NuGet", "nuget.json"),
 ];
+
+/// Resolves requested ecosystem names (or all built-in ecosystems when `selected` is empty).
+pub fn resolve_ecosystems(
+    selected: &[String],
+) -> Result<Vec<(&'static str, &'static str)>, String> {
+    if selected.is_empty() {
+        return Ok(OSV_ECOSYSTEMS.to_vec());
+    }
+    let mut resolved = Vec::new();
+    for name in selected {
+        let trimmed = name.trim();
+        let Some(&entry) = OSV_ECOSYSTEMS
+            .iter()
+            .find(|(eco, _)| eco.eq_ignore_ascii_case(trimmed))
+        else {
+            let supported: Vec<&str> = OSV_ECOSYSTEMS.iter().map(|(eco, _)| *eco).collect();
+            return Err(format!(
+                "unsupported ecosystem `{trimmed}` (supported: {})",
+                supported.join(", ")
+            ));
+        };
+        if !resolved.contains(&entry) {
+            resolved.push(entry);
+        }
+    }
+    Ok(resolved)
+}
+
+/// Returns the local cache JSON filename for a built-in OSV ecosystem name.
+pub fn ecosystem_cache_file(ecosystem: &str) -> Option<&'static str> {
+    OSV_ECOSYSTEMS
+        .iter()
+        .find(|(eco, _)| eco.eq_ignore_ascii_case(ecosystem))
+        .map(|(_, file)| *file)
+}
+
+/// Returns true if `file_name` is one of the built-in ecosystem cache JSON files.
+pub fn is_known_ecosystem_file(file_name: &str) -> bool {
+    OSV_ECOSYSTEMS
+        .iter()
+        .any(|(_, file)| file.eq_ignore_ascii_case(file_name))
+}
 const MAX_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ZIP_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ZIP_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
@@ -125,10 +169,15 @@ pub fn validate_feed_url(url: &str) -> Result<(), String> {
 }
 
 /// Downloads and verifies OSV.dev ecosystem bundles plus an optional custom JSON feed.
-pub fn update_cache(cache_dir: &Path, custom_feed: Option<&str>) -> Result<CacheMeta, String> {
+pub fn update_cache(
+    cache_dir: &Path,
+    custom_feed: Option<&str>,
+    ecosystems: &[String],
+) -> Result<CacheMeta, String> {
     if let Some(feed_url) = custom_feed {
         validate_feed_url(feed_url)?;
     }
+    let targets = resolve_ecosystems(ecosystems)?;
 
     fs::create_dir_all(cache_dir).map_err(|err| {
         format!(
@@ -140,7 +189,7 @@ pub fn update_cache(cache_dir: &Path, custom_feed: Option<&str>) -> Result<Cache
     let mut sources = Vec::new();
     let mut total_advisories = 0usize;
 
-    for (ecosystem, file_name) in OSV_ECOSYSTEMS {
+    for (ecosystem, file_name) in targets {
         let url = format!("https://osv-vulnerabilities.storage.googleapis.com/{ecosystem}/all.zip");
         let bytes = fetch_https_bytes(&url)?;
         let source = ingest_osv_zip(cache_dir, &url, file_name, &bytes)?;

@@ -241,6 +241,10 @@ pub enum DbCommand {
         /// Optional custom advisory feed URL.
         #[arg(long)]
         feed: Option<String>,
+
+        /// Restrict update to specific OSV ecosystems (repeatable, e.g. `--ecosystem npm`).
+        #[arg(long)]
+        ecosystem: Vec<String>,
     },
 }
 
@@ -370,8 +374,8 @@ pub fn run(cli: Cli) -> u8 {
         Command::Scan(args) => run_scan(args),
         Command::Ci(args) => run_ci(args),
         Command::Db {
-            command: DbCommand::Update { feed },
-        } => run_db_update(feed.as_deref()),
+            command: DbCommand::Update { feed, ecosystem },
+        } => run_db_update(feed.as_deref(), &ecosystem),
         Command::Baseline {
             command:
                 BaselineCommand::Save {
@@ -408,7 +412,7 @@ fn run_scan(args: ScanArgs) -> u8 {
     };
     let cache_dir = resolve_osv_cache_dir(&config);
     if args.update_db {
-        if let Err(err) = db_update::update_cache(&cache_dir, None) {
+        if let Err(err) = db_update::update_cache(&cache_dir, None, &[]) {
             eprintln!("wolfgate error: {err}");
             return EXIT_ERROR;
         }
@@ -481,10 +485,10 @@ fn run_ci(args: CiArgs) -> u8 {
     )
 }
 
-fn run_db_update(feed: Option<&str>) -> u8 {
+fn run_db_update(feed: Option<&str>, ecosystems: &[String]) -> u8 {
     let config = Config::load(Path::new("."));
     let cache_dir = resolve_osv_cache_dir(&config);
-    match db_update::update_cache(&cache_dir, feed) {
+    match db_update::update_cache(&cache_dir, feed, ecosystems) {
         Ok(meta) => {
             println!(
                 "Updated OSV advisory cache in {} ({} advisories from {} source(s))",
@@ -691,6 +695,16 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["wolfgate", "ci", ".", "--format", "markdown"]).is_ok());
         assert!(Cli::try_parse_from(["wolfgate", "db", "update"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "wolfgate",
+            "db",
+            "update",
+            "--ecosystem",
+            "Maven",
+            "--ecosystem",
+            "NuGet"
+        ])
+        .is_ok());
         assert!(Cli::try_parse_from(["wolfgate", "baseline", "save", "."]).is_ok());
         assert!(Cli::try_parse_from(["wolfgate", "init"]).is_ok());
         assert!(Cli::try_parse_from(["wolfgate", "rules", "list"]).is_ok());

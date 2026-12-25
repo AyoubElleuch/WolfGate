@@ -685,3 +685,79 @@ fn calibration_regression_fixtures() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn history_subcommand_exit_codes_and_redaction() {
+    let bin = env!("CARGO_BIN_EXE_wolfgate");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("wolfgate_history_cli_{nanos}"));
+    let non_git = base.join("outside");
+    let repo = base.join("repo");
+    std::fs::create_dir_all(&non_git).expect("create non-git dir");
+    std::fs::create_dir_all(&repo).expect("create repo dir");
+
+    let outside = Command::new(bin)
+        .args(["history", non_git.to_str().expect("utf-8 path")])
+        .output()
+        .expect("run wolfgate history outside git");
+    assert_eq!(outside.status.code(), Some(2));
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(out.status.success());
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "WolfGate Test"]);
+
+    std::fs::write(repo.join("app.txt"), "hello = true\n").expect("write clean file");
+    run_git(&["add", "app.txt"]);
+    run_git(&["commit", "-m", "clean init"]);
+
+    let clean = Command::new(bin)
+        .args([
+            "history",
+            repo.to_str().expect("utf-8 path"),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run clean history");
+    assert_eq!(clean.status.code(), Some(0));
+
+    let raw_secret = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+    std::fs::write(repo.join("app.txt"), format!("key = \"{raw_secret}\"\n")).expect("write key");
+    run_git(&["add", "app.txt"]);
+    run_git(&["commit", "-m", "add key"]);
+    std::fs::write(repo.join("app.txt"), "key = \"\"\n").expect("remove key");
+    run_git(&["add", "app.txt"]);
+    run_git(&["commit", "-m", "remove key"]);
+
+    let found = Command::new(bin)
+        .args([
+            "history",
+            repo.to_str().expect("utf-8 path"),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run history with secret");
+    assert_eq!(found.status.code(), Some(1));
+    let stdout = String::from_utf8(found.stdout).expect("utf-8 json");
+    let stderr = String::from_utf8(found.stderr).expect("utf-8 stderr");
+    assert!(!stdout.contains(&raw_secret));
+    assert!(!stderr.contains(&raw_secret));
+    let report: ScanReport = serde_json::from_str(&stdout).expect("valid history json");
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].id, "SEC-001");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

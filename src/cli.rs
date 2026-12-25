@@ -3,6 +3,7 @@
 use crate::baseline::Baseline;
 use crate::config::{starter_config, Config, CONFIG_FILE_NAME};
 use crate::db_update;
+use crate::history::{self, HistoryOptions, DEFAULT_HISTORY_DEPTH};
 use crate::llm;
 use crate::model::{ScanReport, Severity};
 use crate::output;
@@ -149,6 +150,8 @@ pub enum Command {
     },
     /// Run an optional read-only live URL security probe against an authorized target.
     Probe(ProbeArgs),
+    /// Scan Git commit history offline for leaked secrets.
+    History(HistoryArgs),
 }
 
 #[derive(Debug, Args)]
@@ -235,6 +238,37 @@ pub struct CiArgs {
     /// Write the report to a file instead of stdout.
     #[arg(long)]
     pub output: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct HistoryArgs {
+    /// Repository or subdirectory path to inspect.
+    #[arg(default_value = ".")]
+    pub path: PathBuf,
+
+    /// Output format for the history scan report.
+    #[arg(long, value_enum, default_value_t = OutputFormat::Terminal)]
+    pub format: OutputFormat,
+
+    /// Minimum severity that causes a non-zero exit code (1).
+    #[arg(long, value_enum, default_value_t = FailOnSeverity::High)]
+    pub fail_on: FailOnSeverity,
+
+    /// Write the report to a file instead of stdout.
+    #[arg(long)]
+    pub output: Option<PathBuf>,
+
+    /// Maximum number of commits to inspect (default: 200).
+    #[arg(long, default_value_t = DEFAULT_HISTORY_DEPTH)]
+    pub depth: usize,
+
+    /// Scan all Git refs instead of only the current branch.
+    #[arg(long)]
+    pub all: bool,
+
+    /// Directory containing external YAML rules (`.yml`/`.yaml`).
+    #[arg(long)]
+    pub rules_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -431,6 +465,7 @@ pub fn run(cli: Cli) -> u8 {
             EXIT_CLEAN
         }
         Command::Probe(args) => run_probe(args),
+        Command::History(args) => run_history(args),
     }
 }
 
@@ -534,6 +569,45 @@ fn run_scan(args: ScanArgs) -> u8 {
     }
 
     exit_code
+}
+
+fn run_history(args: HistoryArgs) -> u8 {
+    if !ensure_path_exists(&args.path) {
+        return EXIT_ERROR;
+    }
+
+    let config = Config::load(&args.path);
+    let rules_dir = args.rules_dir.as_deref().or(config.rules_dir.as_deref());
+    if let Some(dir) = rules_dir {
+        if !dir.is_dir() {
+            eprintln!(
+                "wolfgate error: rules directory does not exist or is not a directory: {}",
+                dir.display()
+            );
+            return EXIT_ERROR;
+        }
+    }
+
+    let options = HistoryOptions {
+        depth: args.depth,
+        all_refs: args.all,
+        rules_dir: rules_dir.map(Path::to_path_buf),
+    };
+    let findings = match history::scan_history(&args.path, &options) {
+        Ok(findings) => findings,
+        Err(err) => {
+            eprintln!("wolfgate error: {err}");
+            return EXIT_ERROR;
+        }
+    };
+    let report = ScanReport::new(args.path.display().to_string(), findings);
+
+    emit_report(
+        &report,
+        args.format,
+        args.output.as_deref(),
+        args.fail_on.into(),
+    )
 }
 
 fn run_ci(args: CiArgs) -> u8 {

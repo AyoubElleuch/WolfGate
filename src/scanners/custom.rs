@@ -93,6 +93,53 @@ impl CustomRuleScanner {
     pub fn has_rules(&self) -> bool {
         !self.rules.is_empty()
     }
+
+    /// Scans `content` while forcing `redact_secret` once on every matched value,
+    /// regardless of each rule's `redact` flag.
+    pub fn scan_file_redacted(&self, path: &Path, content: &str) -> Vec<Finding> {
+        self.scan_file_inner(path, content, true)
+    }
+
+    fn scan_file_inner(&self, path: &Path, content: &str, force_redact: bool) -> Vec<Finding> {
+        if self.rules.is_empty() {
+            return Vec::new();
+        }
+        let file_str = path.to_string_lossy().replace('\\', "/");
+        let mut findings = Vec::new();
+
+        for rule in &self.rules {
+            if !rule.file_globs.is_empty() && !matches_any_glob(&file_str, &rule.file_globs) {
+                continue;
+            }
+            for (idx, line) in content.lines().enumerate() {
+                if let Some(m) = rule.regex.find(line) {
+                    let raw_match = m.as_str().trim();
+                    let evidence = if force_redact || rule.redact {
+                        redact_secret(raw_match)
+                    } else {
+                        raw_match.to_string()
+                    };
+                    findings.push(Finding {
+                        id: rule.id.clone(),
+                        fingerprint: compute_fingerprint(&rule.id, &file_str, &evidence),
+                        category: rule.category.clone(),
+                        severity: rule.severity,
+                        title: rule.title.clone(),
+                        description: rule.description.clone(),
+                        remediation: rule.remediation.clone(),
+                        evidence,
+                        location: Location {
+                            file: file_str.clone(),
+                            line: Some(idx + 1),
+                            column: Some(line[..m.start()].chars().count() + 1),
+                        },
+                    });
+                }
+            }
+        }
+
+        findings
+    }
 }
 
 fn load_yaml_rules(path: &Path, out: &mut Vec<CompiledCustomRule>) {
@@ -196,44 +243,7 @@ impl Scanner for CustomRuleScanner {
     }
 
     fn scan_file(&self, path: &Path, content: &str) -> Vec<Finding> {
-        if self.rules.is_empty() {
-            return Vec::new();
-        }
-        let file_str = path.to_string_lossy().replace('\\', "/");
-        let mut findings = Vec::new();
-
-        for rule in &self.rules {
-            if !rule.file_globs.is_empty() && !matches_any_glob(&file_str, &rule.file_globs) {
-                continue;
-            }
-            for (idx, line) in content.lines().enumerate() {
-                if let Some(m) = rule.regex.find(line) {
-                    let raw_match = m.as_str().trim();
-                    let evidence = if rule.redact {
-                        redact_secret(raw_match)
-                    } else {
-                        raw_match.to_string()
-                    };
-                    findings.push(Finding {
-                        id: rule.id.clone(),
-                        fingerprint: compute_fingerprint(&rule.id, &file_str, &evidence),
-                        category: rule.category.clone(),
-                        severity: rule.severity,
-                        title: rule.title.clone(),
-                        description: rule.description.clone(),
-                        remediation: rule.remediation.clone(),
-                        evidence,
-                        location: Location {
-                            file: file_str.clone(),
-                            line: Some(idx + 1),
-                            column: Some(line[..m.start()].chars().count() + 1),
-                        },
-                    });
-                }
-            }
-        }
-
-        findings
+        self.scan_file_inner(path, content, false)
     }
 }
 

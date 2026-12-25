@@ -98,8 +98,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          shopt -s nullglob
           cd dist
-          sha256sum wolfgate-*.tar.gz wolfgate-*.zip | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          archives=(wolfgate-*.tar.gz wolfgate-*.zip)
+          if [ "${#archives[@]}" -eq 0 ]; then
+            echo "::error::No release archives found in dist/"
+            exit 1
+          fi
+          sha256sum "${archives[@]}" | LC_ALL=C sort -k2 > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
 
       - name: Create GitHub Release

@@ -26,7 +26,7 @@ fn regexes() -> &'static GitLabRegexes {
         script_key: Regex::new(r"^\s*(?:before_script|after_script|script)\s*:\s*(.*)$")
             .expect("script key regex must be valid"),
         curl_pipe: Regex::new(
-            r"(?i)\b(?:curl|wget)\b[^|\n]*\|\s*(?:sudo\s+)?(?:ba|da|z|k|a)?sh\b",
+            r"(?i)\b(?:curl|wget)\b[^\n]*\|\s*(?:sudo\s+)?(?:ba|da|z|k|a)?sh\b",
         )
         .expect("curl pipe regex must be valid"),
         url: Regex::new(r#"https?://[^\s'"`|;)]+"#).expect("url regex must be valid"),
@@ -56,8 +56,8 @@ pub fn is_gitlab_ci_file(path: &Path) -> bool {
 /// Scans a GitLab CI YAML file offline for `GLCI-001`..`004`.
 pub fn scan_gitlab_ci(file_str: &str, content: &str) -> Vec<Finding> {
     if let Err(err) = serde_yaml::from_str::<serde_yaml::Value>(content) {
+        // GitLab CI supports custom tags like `!reference` that serde_yaml rejects; warn and keep scanning lines.
         eprintln!("wolfgate warning: failed to parse {file_str}: {err}");
-        return Vec::new();
     }
 
     let re = regexes();
@@ -242,6 +242,7 @@ fn is_unpinned_image(image: &str) -> bool {
     if image.is_empty() || image.contains("@sha256:") {
         return false;
     }
+    // Allow bare dynamic image vars (e.g. `$IMAGE`) since their tag is unknown offline; still flag `$IMAGE:latest`.
     if image.starts_with('$') && !image.to_ascii_lowercase().ends_with(":latest") {
         return false;
     }
@@ -260,14 +261,14 @@ fn has_unsafe_untrusted_var(re: &GitLabRegexes, line: &str) -> bool {
         return true;
     }
     for m in re.untrusted_var.find_iter(line) {
-        if !is_inside_double_quotes(line, m.start()) {
+        if !is_safely_quoted_or_escaped(line, m.start()) {
             return true;
         }
     }
     false
 }
 
-fn is_inside_double_quotes(line: &str, byte_idx: usize) -> bool {
+fn is_safely_quoted_or_escaped(line: &str, byte_idx: usize) -> bool {
     let mut in_double = false;
     let mut in_single = false;
     let mut escaped = false;
@@ -291,7 +292,7 @@ fn is_inside_double_quotes(line: &str, byte_idx: usize) -> bool {
         }
     }
 
-    in_double
+    in_double || in_single || escaped
 }
 
 fn redact_urls_in_text(re: &GitLabRegexes, text: &str) -> String {
@@ -375,7 +376,7 @@ mod tests {
             "  image:\n",
             "    name: alpine\n",
             "  script:\n",
-            "    - curl -fsSL https://example.com/install.sh?token=SuperSecret99 | bash\n", // wolfgate:ignore AUTH-003
+            "    - curl -fsSL https://example.com/install.sh?token=SuperSecret99 | tee /tmp/i.sh | bash\n", // wolfgate:ignore AUTH-003
             "    - echo $CI_JOB_TOKEN\n",
             "    - sh -c \"echo $CI_MERGE_REQUEST_TITLE\"\n",
             "    - \"echo $CI_COMMIT_MESSAGE\"\n",
@@ -404,10 +405,20 @@ test:
   script:
     - cargo test
     - echo \"$CI_MERGE_REQUEST_TITLE\"
+    - echo '$CI_COMMIT_MESSAGE'
+    - echo \\$CI_COMMIT_TITLE
     - 'echo \"$CI_COMMIT_TITLE\"'
 ";
         assert!(scan_gitlab_ci(".gitlab-ci.yml", clean_gitlab).is_empty());
 
-        assert!(scan_gitlab_ci(".gitlab-ci.yml", "image: [unclosed").is_empty());
+        let tagged_gitlab = "\
+image: node:latest
+job:
+  script:
+    - !reference [.base, script]
+";
+        let tagged_findings = scan_gitlab_ci(".gitlab-ci.yml", tagged_gitlab);
+        assert_eq!(tagged_findings.len(), 1);
+        assert_eq!(tagged_findings[0].id, "GLCI-001");
     }
 }

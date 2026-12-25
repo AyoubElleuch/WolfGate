@@ -12,6 +12,7 @@ use crate::scanners::code::CodeScanner;
 use crate::scanners::db::DbScanner;
 use crate::scanners::deps::DepScanner;
 use crate::scanners::docker::DockerScanner;
+use crate::scanners::iac::IacScanner;
 use crate::scanners::secrets::SecretScanner;
 use crate::scanners::{filter_findings, run_scanners_with_excludes, Scanner};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -69,6 +70,12 @@ const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
     ("CODE-002", "high", "Unsafe eval or deserialization"),
     ("CODE-003", "medium", "Unescaped HTML/XSS sink"),
     ("CODE-004", "medium", "Broken or deprecated cipher"),
+    ("IAC-001", "high", "Risky Docker Compose runtime setting"),
+    (
+        "IAC-002",
+        "high",
+        "Risky Kubernetes runtime or wildcard RBAC",
+    ),
 ];
 
 /// WolfGate offline-first security scanner CLI.
@@ -315,6 +322,7 @@ fn build_scanners(cache_dir: &Path) -> Vec<Box<dyn Scanner>> {
     vec![
         Box::new(SecretScanner::new()),
         Box::new(DockerScanner::new()),
+        Box::new(IacScanner::new()),
         Box::new(ApiScanner::new()),
         Box::new(DbScanner::new()),
         Box::new(CodeScanner::new()),

@@ -86,8 +86,8 @@ jobs:
           payload = {
               "model": model,
               "temperature": 0.1,
-              "max_tokens": 32000,
-              "reasoning": {"effort": "low"},
+              "max_tokens": 65536,
+              "reasoning": {"max_tokens": 2048},
               "messages": [
                   {"role": "system", "content": system_prompt},
                   {

@@ -10,9 +10,10 @@ WolfGate is an offline-first security scanner CLI written in Rust, Bash, and YAM
 
 - **Secrets:** Known key prefixes (cloud, AI, package registry, and Git providers), high-entropy strings, and private key headers. Output always masks secret values (e.g. `AKIA****XY`).
 - **Docker and `.env`:** Root `USER`, `:latest` base images, `ADD` URLs, and committed `.env` files with values.
-- **API and session security:** Plain `http://` endpoints, disabled TLS checks, permissive CORS, missing rate limits or timeouts, weak JWT settings, missing cookie flags (`HttpOnly`, `Secure`, `SameSite`), tokens in URLs or logs, and unguarded Express, FastAPI, Flask, and Next.js App Router routes.
+- **Infrastructure as Code (IaC):** Docker Compose `privileged: true`, `network_mode: host`, and `docker.sock` mounts (`IAC-001`), Kubernetes `privileged`, `runAsUser: 0`, `hostNetwork`, `hostPID`, and wildcard RBAC rules (`IAC-002`), plus Terraform `.tf` public S3 ACLs, `storage_encrypted = false` (`IAC-003`), and `0.0.0.0/0` ingress on SSH/RDP/DB ports (`IAC-004`).
+- **API and session security:** Plain `http://` endpoints, disabled TLS checks, permissive CORS, missing rate limits or timeouts, weak JWT settings, missing cookie flags (`HttpOnly`, `Secure`, `SameSite`), tokens in URLs or logs, and unguarded Express, FastAPI, Flask, and Next.js App Router routes (`AUTH-004` scans each route file locally and does not trace external Next.js `middleware.ts` guards; use `// wolfgate:ignore AUTH-004` when auth is enforced externally).
 - **Database configs and SQL:** Missing TLS (`sslmode=require`), publicly bound ports, default credentials, broad grants or missing RLS, string-interpolated SQL, and missing query timeouts or pool caps.
-- **Dependencies:** Offline lockfile checks (`Cargo.lock`, `package-lock.json`, `requirements.txt`, `go.sum`, `pnpm-lock.yaml`, `yarn.lock`) against a local OSV JSON cache.
+- **Dependencies:** Offline lockfile checks (`Cargo.lock`, `package-lock.json`, `requirements.txt`, `poetry.lock`, `uv.lock`, `go.sum`, `pnpm-lock.yaml`, `yarn.lock`, `Gemfile.lock`, `composer.lock`) against a local OSV JSON cache.
 - **GitHub Actions CI/CD:** Attack-path chains (`pull_request_target`), untrusted `${{ github.event.* }}` interpolation in `run:` blocks, unpinned actions, broad `permissions:`, `curl | bash`, and inline secret echoes.
 - **Dangerous code sinks:** Command injection, unsafe eval/deserialization, unescaped HTML/XSS sinks, and broken ciphers (ECB, RC4, DES, `createCipher`) across JS/TS, Python, Go, Rust, Java, PHP, Ruby, and C#.
 
@@ -32,6 +33,8 @@ wolfgate scan . --baseline .wolfgate-baseline.json --fail-on high
 wolfgate scan . --category db --skip-rule DB-001
 wolfgate scan . --format github
 wolfgate scan . --format markdown
+wolfgate scan . --staged
+wolfgate scan . --diff origin/main
 wolfgate ci . --format sarif --output ci.sarif
 wolfgate db update
 wolfgate baseline save . --exclude "tests/fixtures/**"
@@ -77,7 +80,7 @@ Install and run WolfGate locally against this repository:
 
 ## Status
 
-Phases 1–3 are complete (core scanners, offline CI/CD engine, baseline diff, SARIF 2.1.0, pre-commit hook, local Docker/act dry-run, local OSV updater, and optional read-only live URL probe). Phase 4 extensibility is next.
+Phases 1–3.5 are complete (core scanners, offline CI/CD engine, baseline diff, SARIF 2.1.0, GitHub annotations/Markdown, inline ignore directives, multi-language code sinks, Docker Compose/Kubernetes/Terraform IaC, extended lockfile support, git-aware `--diff`/`--staged` scanning, hooks, local Docker/act dry-run, local OSV updater, and optional read-only live URL probe). Phase 4 extensibility and Phase 5 real-world benchmarking are next.
 
 ## License
 

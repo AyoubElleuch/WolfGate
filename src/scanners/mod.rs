@@ -6,6 +6,7 @@ pub mod code;
 pub mod db;
 pub mod deps;
 pub mod docker;
+pub mod iac;
 pub mod secrets;
 
 use crate::config::matches_any_glob;
@@ -14,6 +15,7 @@ use ignore::WalkBuilder;
 use rayon::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// Maximum file size scanned as text (2 MiB) to avoid reading large blobs.
 const MAX_SCAN_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -79,6 +81,119 @@ pub fn collect_files_with_excludes(root: &Path, excludes: &[String]) -> Vec<Path
     files
 }
 
+/// Collects changed or staged files from Git under `root`, skipping symlinks, submodules,
+/// oversized files, and paths matching `excludes`.
+///
+/// Rejects `diff_ref` values that are empty or start with `-`, and returns an error when
+/// `root` is outside a Git repository or `git` fails.
+pub fn collect_git_diff_files(
+    root: &Path,
+    diff_ref: Option<&str>,
+    staged: bool,
+    excludes: &[String],
+) -> Result<Vec<PathBuf>, String> {
+    if let Some(reference) = diff_ref {
+        if reference.is_empty() || reference.starts_with('-') {
+            return Err(format!(
+                "invalid --diff ref `{reference}`: must not be empty or start with `-`"
+            ));
+        }
+    }
+
+    let git_dir = if root.is_file() {
+        root.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+    } else {
+        root
+    };
+    let top_output = Command::new("git")
+        .arg("-C")
+        .arg(git_dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .map_err(|err| format!("failed to run git: {err}"))?;
+    if !top_output.status.success() {
+        let stderr = String::from_utf8_lossy(&top_output.stderr);
+        return Err(format!(
+            "`--diff`/`--staged` requires a Git repository: {}",
+            stderr.trim()
+        ));
+    }
+    let repo_root_raw = String::from_utf8_lossy(&top_output.stdout)
+        .trim()
+        .to_string();
+    let canon_repo_root = fs::canonicalize(&repo_root_raw)
+        .map_err(|err| format!("failed to resolve git root `{repo_root_raw}`: {err}"))?;
+    let canon_target = fs::canonicalize(root)
+        .map_err(|err| format!("failed to resolve target `{}`: {err}", root.display()))?;
+
+    let mut diff_cmd = Command::new("git");
+    diff_cmd.arg("-C").arg(&canon_repo_root).args([
+        "diff",
+        "--name-only",
+        "-z",
+        "--diff-filter=ACMR",
+    ]);
+    if staged {
+        diff_cmd.arg("--cached");
+    } else if let Some(reference) = diff_ref {
+        diff_cmd.arg(reference).arg("--");
+    }
+
+    let diff_output = diff_cmd
+        .output()
+        .map_err(|err| format!("failed to run git diff: {err}"))?;
+    if !diff_output.status.success() {
+        let stderr = String::from_utf8_lossy(&diff_output.stderr);
+        return Err(format!("git diff failed: {}", stderr.trim()));
+    }
+
+    let mut files = Vec::new();
+    for entry in diff_output.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Ok(rel_str) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        let mut abs = canon_repo_root.clone();
+        for part in rel_str.split('/') {
+            if !part.is_empty() {
+                abs.push(part);
+            }
+        }
+        let Ok(meta) = fs::symlink_metadata(&abs) else {
+            continue;
+        };
+        if meta.file_type().is_symlink()
+            || !meta.file_type().is_file()
+            || meta.len() > MAX_SCAN_FILE_BYTES
+        {
+            continue;
+        }
+
+        if canon_target.is_file() {
+            if abs == canon_target {
+                files.push(root.to_path_buf());
+            }
+            continue;
+        }
+
+        let Ok(rel_to_target) = abs.strip_prefix(&canon_target) else {
+            continue;
+        };
+        if !excludes.is_empty() && matches_any_glob(&rel_to_target.to_string_lossy(), excludes) {
+            continue;
+        }
+        files.push(root.join(rel_to_target));
+    }
+
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
 /// Runs all provided scanners in parallel across collected files under `root`.
 pub fn run_scanners(root: &Path, scanners: &[Box<dyn Scanner>]) -> Vec<Finding> {
     run_scanners_with_excludes(root, scanners, &[])
@@ -91,6 +206,15 @@ pub fn run_scanners_with_excludes(
     excludes: &[String],
 ) -> Vec<Finding> {
     let files = collect_files_with_excludes(root, excludes);
+    run_scanners_on_files(root, &files, scanners)
+}
+
+/// Runs all provided scanners in parallel across an explicit list of files under `root`.
+pub fn run_scanners_on_files(
+    root: &Path,
+    files: &[PathBuf],
+    scanners: &[Box<dyn Scanner>],
+) -> Vec<Finding> {
     let mut findings: Vec<Finding> = files
         .par_iter()
         .flat_map_iter(|path| {

@@ -205,12 +205,15 @@ impl Scanner for DepScanner {
         };
 
         let deps = match file_name {
-            "Cargo.lock" => parse_cargo_lock(content),
+            "Cargo.lock" => parse_toml_package_lock(content, "crates.io"),
+            "poetry.lock" | "uv.lock" => parse_toml_package_lock(content, "PyPI"),
             "package-lock.json" => parse_package_lock(path, content),
             "requirements.txt" => parse_requirements_txt(content),
             "go.sum" => parse_go_sum(content),
             "pnpm-lock.yaml" => parse_pnpm_lock(path, content),
             "yarn.lock" => parse_yarn_lock(content),
+            "Gemfile.lock" => parse_gemfile_lock(content),
+            "composer.lock" => parse_composer_lock(path, content),
             _ => return Vec::new(),
         };
 
@@ -223,8 +226,10 @@ impl Scanner for DepScanner {
     }
 }
 
-fn parse_cargo_lock(content: &str) -> Vec<Dependency> {
+fn parse_toml_package_lock(content: &str, ecosystem: &'static str) -> Vec<Dependency> {
     let mut deps = Vec::new();
+    let mut seen = HashSet::new();
+    let mut in_package = false;
     let mut cur_name: Option<String> = None;
     let mut cur_version: Option<String> = None;
     let mut cur_line: Option<usize> = None;
@@ -234,28 +239,37 @@ fn parse_cargo_lock(content: &str) -> Vec<Dependency> {
         let line = raw_line.trim();
         if line == "[[package]]" {
             if let (Some(name), Some(version)) = (cur_name.take(), cur_version.take()) {
-                deps.push(Dependency {
-                    ecosystem: "crates.io",
-                    name,
-                    version,
-                    line: cur_line.take(),
-                });
+                if seen.insert((name.clone(), version.clone())) {
+                    deps.push(Dependency {
+                        ecosystem,
+                        name,
+                        version,
+                        line: cur_line.take(),
+                    });
+                }
             }
+            in_package = true;
             cur_line = Some(line_num);
-        } else if let Some(val) = line.strip_prefix("name = ") {
-            cur_name = Some(val.trim().trim_matches('"').to_string());
-        } else if let Some(val) = line.strip_prefix("version = ") {
-            cur_version = Some(val.trim().trim_matches('"').to_string());
+        } else if line.starts_with('[') && line.ends_with(']') {
+            in_package = false;
+        } else if in_package {
+            if let Some(val) = line.strip_prefix("name = ") {
+                cur_name = Some(val.trim().trim_matches(['"', '\'']).to_string());
+            } else if let Some(val) = line.strip_prefix("version = ") {
+                cur_version = Some(val.trim().trim_matches(['"', '\'']).to_string());
+            }
         }
     }
 
     if let (Some(name), Some(version)) = (cur_name, cur_version) {
-        deps.push(Dependency {
-            ecosystem: "crates.io",
-            name,
-            version,
-            line: cur_line,
-        });
+        if seen.insert((name.clone(), version.clone())) {
+            deps.push(Dependency {
+                ecosystem,
+                name,
+                version,
+                line: cur_line,
+            });
+        }
     }
 
     deps
@@ -496,6 +510,100 @@ fn parse_yarn_lock(content: &str) -> Vec<Dependency> {
                     name,
                     version: version.to_string(),
                     line: Some(line),
+                });
+            }
+        }
+    }
+
+    deps
+}
+
+fn parse_gemfile_lock(content: &str) -> Vec<Dependency> {
+    let mut seen = HashSet::new();
+    let mut deps = Vec::new();
+    let mut in_specs = false;
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
+        if indent == 0 {
+            in_specs = false;
+            continue;
+        }
+        if indent == 2 && trimmed == "specs:" {
+            in_specs = true;
+            continue;
+        }
+        if !in_specs {
+            continue;
+        }
+        if indent < 4 {
+            in_specs = false;
+            continue;
+        }
+        if indent != 4 {
+            continue;
+        }
+        let Some((name, rest)) = trimmed.split_once(" (") else {
+            continue;
+        };
+        let Some(raw_ver) = rest.strip_suffix(')') else {
+            continue;
+        };
+        let version = raw_ver.split('-').next().unwrap_or(raw_ver).trim();
+        if !name.is_empty()
+            && !version.is_empty()
+            && seen.insert((name.to_string(), version.to_string()))
+        {
+            deps.push(Dependency {
+                ecosystem: "RubyGems",
+                name: name.to_string(),
+                version: version.to_string(),
+                line: Some(idx + 1),
+            });
+        }
+    }
+
+    deps
+}
+
+fn parse_composer_lock(path: &Path, content: &str) -> Vec<Dependency> {
+    let parsed: Value = match serde_json::from_str(content) {
+        Ok(val) => val,
+        Err(err) => {
+            eprintln!(
+                "wolfgate warning: failed to parse {}: {err}",
+                path.display()
+            );
+            return Vec::new();
+        }
+    };
+
+    let mut seen = HashSet::new();
+    let mut deps = Vec::new();
+    for section in ["packages", "packages-dev"] {
+        let Some(list) = parsed.get(section).and_then(Value::as_array) else {
+            continue;
+        };
+        for pkg in list {
+            let Some(name) = pkg.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(version) = pkg.get("version").and_then(Value::as_str) else {
+                continue;
+            };
+            if !name.is_empty()
+                && !version.is_empty()
+                && seen.insert((name.to_string(), version.to_string()))
+            {
+                deps.push(Dependency {
+                    ecosystem: "Packagist",
+                    name: name.to_string(),
+                    version: version.to_string(),
+                    line: None,
                 });
             }
         }
@@ -748,6 +856,81 @@ minimist@^1.2.0, minimist@^1.2.1:
         let mut yarn_ids: Vec<&str> = yarn_findings.iter().map(|f| f.id.as_str()).collect();
         yarn_ids.sort();
         assert_eq!(yarn_ids, vec!["GHSA-pnpm-2", "GHSA-yarn-1"]);
+    }
+
+    #[test]
+    fn matches_poetry_uv_gemfile_and_composer_lockfiles() {
+        let scanner = DepScanner::new(vec![
+            sample_advisory("GHSA-py-1", "PyPI", "urllib3", "2.0.7"),
+            sample_advisory("GHSA-rb-1", "RubyGems", "nokogiri", "1.16.3"),
+            sample_advisory(
+                "GHSA-php-1",
+                "Packagist",
+                "symfony/http-foundation",
+                "6.4.4",
+            ),
+        ]);
+
+        let poetry_lock = "\
+[[package]]
+name = \"urllib3\"
+version = \"2.0.6\"
+
+[package.dependencies]
+name = \"ignored-subtable\"
+version = \"0.0.1\"
+
+[[package]]
+name = \"requests\"
+version = \"2.32.0\"
+";
+        let poetry_findings = scanner.scan_file(Path::new("poetry.lock"), poetry_lock);
+        assert_eq!(poetry_findings.len(), 1);
+        assert_eq!(poetry_findings[0].id, "GHSA-py-1");
+        assert_eq!(poetry_findings[0].location.line, Some(1));
+
+        let uv_lock = "\
+version = 1
+
+[[package]]
+name = \"urllib3\"
+version = \"2.0.6\"
+";
+        let uv_findings = scanner.scan_file(Path::new("uv.lock"), uv_lock);
+        assert_eq!(uv_findings.len(), 1);
+        assert_eq!(uv_findings[0].id, "GHSA-py-1");
+
+        let gemfile_lock = "\
+GEM
+  remote: https://rubygems.org/
+  specs:
+    nokogiri (1.16.2-x86_64-linux)
+      racc (~> 1.4)
+    rack (3.0.9)
+
+DEPENDENCIES
+  nokogiri (~> 1.16)
+";
+        let gem_findings = scanner.scan_file(Path::new("Gemfile.lock"), gemfile_lock);
+        assert_eq!(gem_findings.len(), 1);
+        assert_eq!(gem_findings[0].id, "GHSA-rb-1");
+        assert_eq!(gem_findings[0].location.line, Some(4));
+
+        let composer_lock = r#"{
+            "packages": [
+                {"name": "symfony/http-foundation", "version": "v6.4.3"}
+            ],
+            "packages-dev": [
+                {"name": "phpunit/phpunit", "version": "10.5.0"}
+            ]
+        }"#;
+        let composer_findings = scanner.scan_file(Path::new("composer.lock"), composer_lock);
+        assert_eq!(composer_findings.len(), 1);
+        assert_eq!(composer_findings[0].id, "GHSA-php-1");
+
+        assert!(scanner
+            .scan_file(Path::new("composer.lock"), "{invalid json")
+            .is_empty());
     }
 
     #[test]

@@ -385,3 +385,107 @@ fn scans_vuln_github_actions_fixture_and_ci_subcommand() {
         .expect("run wolfgate ci on clean_repo");
     assert_eq!(clean_ci.status.code(), Some(0));
 }
+
+#[test]
+fn git_diff_and_staged_scan_modes() {
+    let bin = env!("CARGO_BIN_EXE_wolfgate");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("wolfgate_git_scan_{nanos}"));
+    let non_git = base.join("outside");
+    let repo = base.join("repo");
+    std::fs::create_dir_all(&non_git).expect("create non-git dir");
+    std::fs::create_dir_all(&repo).expect("create git repo dir");
+
+    let outside_out = Command::new(bin)
+        .args(["scan", non_git.to_str().expect("utf-8 path"), "--staged"])
+        .output()
+        .expect("run wolfgate --staged outside git");
+    assert_eq!(outside_out.status.code(), Some(2));
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "WolfGate Test"]);
+
+    std::fs::write(
+        repo.join("clean.ts"),
+        "export const api = \"https://api.example.com\";\n",
+    )
+    .expect("write clean file");
+    run_git(&["add", "clean.ts"]);
+    run_git(&["commit", "-m", "init"]);
+
+    let bad_ref = Command::new(bin)
+        .args([
+            "scan",
+            repo.to_str().expect("utf-8 path"),
+            "--diff=-bad-flag",
+        ])
+        .output()
+        .expect("run wolfgate with leading-dash ref");
+    assert_eq!(bad_ref.status.code(), Some(2));
+
+    std::fs::create_dir_all(repo.join("sub")).expect("create nested dir");
+    std::fs::write(
+        repo.join("sub").join("staged.ts"),
+        "const url = \"http://api.production.acme.io/v1\";\n", // wolfgate:ignore API-001
+    )
+    .expect("write staged file");
+    std::fs::write(
+        repo.join("unstaged.ts"),
+        "const url = \"http://api.other.acme.io/v1\";\n", // wolfgate:ignore API-001
+    )
+    .expect("write unstaged file");
+    run_git(&["add", "sub/staged.ts"]);
+
+    let staged_out = Command::new(bin)
+        .args([
+            "scan",
+            repo.to_str().expect("utf-8 path"),
+            "--staged",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run wolfgate --staged");
+    assert_eq!(staged_out.status.code(), Some(1));
+    let staged_report: ScanReport =
+        serde_json::from_slice(&staged_out.stdout).expect("valid staged json");
+    assert_eq!(staged_report.findings.len(), 1);
+    assert_eq!(staged_report.findings[0].location.file, "sub/staged.ts");
+
+    let diff_out = Command::new(bin)
+        .args([
+            "scan",
+            repo.to_str().expect("utf-8 path"),
+            "--diff",
+            "HEAD",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run wolfgate --diff HEAD");
+    assert_eq!(diff_out.status.code(), Some(1));
+    let diff_report: ScanReport =
+        serde_json::from_slice(&diff_out.stdout).expect("valid diff json");
+    assert_eq!(diff_report.findings.len(), 1);
+    assert_eq!(diff_report.findings[0].location.file, "sub/staged.ts");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

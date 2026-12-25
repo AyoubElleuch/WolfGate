@@ -25,6 +25,8 @@ const OSV_ECOSYSTEMS: &[(&str, &str)] = &[
     ("npm", "npm.json"),
     ("PyPI", "pypi.json"),
     ("Go", "go.json"),
+    ("RubyGems", "rubygems.json"),
+    ("Packagist", "packagist.json"),
 ];
 const MAX_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ZIP_ENTRY_BYTES: u64 = 16 * 1024 * 1024;

@@ -1,0 +1,7 @@
+- id: wolfgate
+  name: WolfGate security scan
+  description: Scan staged files offline with WolfGate before committing.
+  entry: wolfgate scan --staged
+  language: system
+  pass_filenames: false
+  stages: [pre-commit]

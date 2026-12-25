@@ -78,6 +78,18 @@ Use `action.yml` in a workflow (pin the action to a full 40-character commit SHA
 
 The action downloads the matching release archive, verifies its SHA-256 checksum against `SHA256SUMS.txt`, and runs `wolfgate scan`. Optional inputs: `path`, `baseline`, and `output`.
 
+### `pre-commit` Framework
+
+With `wolfgate` installed on `PATH`, add this to `.pre-commit-config.yaml`:
+
+```yaml
+repos:
+  - repo: https://github.com/AyoubElleuch/WolfGate
+    rev: v0.1.0
+    hooks:
+      - id: wolfgate
+```
+
 ### Exit Codes
 
 - `0` — Clean (no findings at or above `--fail-on`, default `high`).

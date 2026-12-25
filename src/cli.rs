@@ -9,6 +9,7 @@ use crate::probe;
 use crate::scanners::api::ApiScanner;
 use crate::scanners::cicd::CicdScanner;
 use crate::scanners::code::CodeScanner;
+use crate::scanners::custom::CustomRuleScanner;
 use crate::scanners::db::DbScanner;
 use crate::scanners::deps::DepScanner;
 use crate::scanners::docker::DockerScanner;
@@ -194,6 +195,10 @@ pub struct ScanArgs {
     /// Scan only files currently staged in the Git index.
     #[arg(long, conflicts_with = "diff")]
     pub staged: bool,
+
+    /// Directory containing external YAML rules (`.yml`/`.yaml`) or WASM plugins.
+    #[arg(long)]
+    pub rules_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -366,8 +371,8 @@ fn emit_report(
     exit_code_for_report(report, fail_on)
 }
 
-fn build_scanners(cache_dir: &Path) -> Vec<Box<dyn Scanner>> {
-    vec![
+fn build_scanners(cache_dir: &Path, rules_dir: Option<&Path>) -> Vec<Box<dyn Scanner>> {
+    let mut scanners: Vec<Box<dyn Scanner>> = vec![
         Box::new(SecretScanner::new()),
         Box::new(DockerScanner::new()),
         Box::new(IacScanner::new()),
@@ -377,7 +382,14 @@ fn build_scanners(cache_dir: &Path) -> Vec<Box<dyn Scanner>> {
         Box::new(CicdScanner::new()),
         Box::new(ManifestScanner::new()),
         Box::new(DepScanner::from_cache_dir(cache_dir)),
-    ]
+    ];
+    if let Some(dir) = rules_dir {
+        let custom = CustomRuleScanner::from_dir(dir);
+        if custom.has_rules() {
+            scanners.push(Box::new(custom));
+        }
+    }
+    scanners
 }
 
 /// Dispatches a parsed CLI command and returns the process exit code (`0`, `1`, or `2`).
@@ -447,7 +459,17 @@ fn run_scan(args: ScanArgs) -> u8 {
         None
     };
 
-    let scanners = build_scanners(&cache_dir);
+    if let Some(dir) = args.rules_dir.as_deref() {
+        if !dir.is_dir() {
+            eprintln!(
+                "wolfgate error: --rules-dir does not exist or is not a directory: {}",
+                dir.display()
+            );
+            return EXIT_ERROR;
+        }
+    }
+    let rules_dir = args.rules_dir.as_deref().or(config.rules_dir.as_deref());
+    let scanners = build_scanners(&cache_dir, rules_dir);
     let mut findings = match git_files {
         Some(files) => run_scanners_on_files(&args.path, &files, &scanners),
         None => run_scanners_with_excludes(&args.path, &scanners, &excludes),
@@ -526,7 +548,7 @@ fn run_baseline_save(path: &Path, output: &Path, exclude: &[String]) -> u8 {
     let cache_dir = resolve_osv_cache_dir(&config);
     let mut excludes = config.exclude.clone();
     excludes.extend_from_slice(exclude);
-    let scanners = build_scanners(&cache_dir);
+    let scanners = build_scanners(&cache_dir, config.rules_dir.as_deref());
     let findings = run_scanners_with_excludes(path, &scanners, &excludes);
     let findings = filter_findings(findings, &config.ignore_rules, &[]);
     let baseline = Baseline::from_findings(&findings);

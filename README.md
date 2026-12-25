@@ -11,10 +11,10 @@ WolfGate is an offline-first security scanner CLI written in Rust, Bash, and YAM
 - **Secrets:** Known key prefixes (cloud, AI, package registry, and Git providers), high-entropy strings, and private key headers. Output always masks secret values (e.g. `AKIA****XY`).
 - **Docker and `.env`:** Root `USER`, `:latest` base images, `ADD` URLs, and committed `.env` files with values.
 - **Infrastructure as Code (IaC):** Docker Compose `privileged: true`, `network_mode: host`, and `docker.sock` mounts (`IAC-001`), Kubernetes `privileged`, `runAsUser: 0`, `hostNetwork`, `hostPID`, and wildcard RBAC rules (`IAC-002`), plus Terraform `.tf` public S3 ACLs, `storage_encrypted = false` (`IAC-003`), and `0.0.0.0/0` ingress on SSH/RDP/DB ports (`IAC-004`).
-- **API and session security:** Plain `http://` endpoints, disabled TLS checks, permissive CORS, missing rate limits or timeouts, weak JWT settings, missing cookie flags (`HttpOnly`, `Secure`, `SameSite`), tokens in URLs or logs, and unguarded Express, FastAPI, Flask, and Next.js App Router routes (`AUTH-004` scans each route file locally and does not trace external Next.js `middleware.ts` guards; use `// wolfgate:ignore AUTH-004` when auth is enforced externally).
+- **API and session security:** Plain `http://` endpoints, disabled TLS checks, permissive CORS, missing rate limits or timeouts, weak JWT settings, missing cookie flags (`HttpOnly`, `Secure`, `SameSite`), tokens in URLs or logs, and unguarded Express, FastAPI, Flask, Next.js App Router, Rails, Go (`gin`/`echo`/`chi`), and Laravel routes (`AUTH-004` scans each route file locally and does not trace external Next.js `middleware.ts` guards; use `// wolfgate:ignore AUTH-004` when auth is enforced externally).
 - **Database configs and SQL:** Missing TLS (`sslmode=require`), publicly bound ports, default credentials, broad grants or missing RLS, string-interpolated SQL, and missing query timeouts or pool caps.
-- **Dependencies:** Offline lockfile checks (`Cargo.lock`, `package-lock.json`, `requirements.txt`, `poetry.lock`, `uv.lock`, `go.sum`, `pnpm-lock.yaml`, `yarn.lock`, `Gemfile.lock`, `composer.lock`) against a local OSV JSON cache.
-- **GitHub Actions CI/CD:** Attack-path chains (`pull_request_target`), untrusted `${{ github.event.* }}` interpolation in `run:` blocks, unpinned actions, broad `permissions:`, `curl | bash`, and inline secret echoes.
+- **Dependencies:** Offline lockfile checks (`Cargo.lock`, `package-lock.json`, `requirements.txt`, `poetry.lock`, `uv.lock`, `go.sum`, `pnpm-lock.yaml`, `yarn.lock`, `Gemfile.lock`, `composer.lock`, `gradle.lockfile`, `packages.lock.json`) with lazy per-ecosystem OSV JSON cache loading.
+- **GitHub Actions & GitLab CI:** GitHub Actions attack-path chains (`pull_request_target`), untrusted `${{ github.event.* }}` interpolation in `run:` blocks, unpinned actions, broad `permissions:`, `curl | bash`, and inline secret echoes (`GHA-001`..`006`), plus GitLab CI `.gitlab-ci.yml` unpinned images, `curl | bash`, echoed secrets, and untrusted MR/commit variables (`GLCI-001`..`004`).
 - **Dangerous code sinks:** Command injection, unsafe eval/deserialization, unescaped HTML/XSS sinks, and broken ciphers (ECB, RC4, DES, `createCipher`) across JS/TS, Python, Go, Rust, Java, PHP, Ruby, and C#.
 
 ## Rules
@@ -56,6 +56,38 @@ display at 10 errors and 10 warnings per step, so large reports may be truncated
 ```bash
 ./scripts/install-hooks.sh         # Install Git pre-commit hook for staged files
 ./scripts/run-ci-local.sh -n       # Dry-run GitHub Actions locally via Docker + act (dummy secrets only)
+./scripts/package-release.sh v0.1.0 x86_64-unknown-linux-gnu dist
+```
+
+Pushing a `v*` git tag runs `.github/workflows/release.yml`, which builds Linux (`x86_64`), macOS (`aarch64` and `x86_64`), and Windows (`x86_64`) release archives with a verified `SHA256SUMS.txt` file attached to the GitHub Release.
+
+### Reusable GitHub Action
+
+Use `action.yml` in a workflow (pin the action to a full 40-character commit SHA and set a pinned `version` tag):
+
+```yaml
+- name: Run WolfGate
+  uses: AyoubElleuch/WolfGate@<40-char-commit-sha>
+  with:
+    version: v0.1.0
+    format: github
+    fail-on: high
+    exclude: |
+      tests/fixtures/**
+```
+
+The action downloads the matching release archive, verifies its SHA-256 checksum against `SHA256SUMS.txt`, and runs `wolfgate scan`. Optional inputs: `path`, `baseline`, and `output`.
+
+### `pre-commit` Framework
+
+With `wolfgate` installed on `PATH`, add this to `.pre-commit-config.yaml`:
+
+```yaml
+repos:
+  - repo: https://github.com/AyoubElleuch/WolfGate
+    rev: v0.1.0
+    hooks:
+      - id: wolfgate
 ```
 
 ### Exit Codes

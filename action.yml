@@ -1,0 +1,153 @@
+name: WolfGate Security Scan
+description: Run the WolfGate offline security scanner with SHA-256 verified release binaries.
+
+inputs:
+  version:
+    description: Pinned WolfGate release tag to download (for example, v0.1.0).
+    required: true
+  path:
+    description: Directory or file path to scan.
+    required: false
+    default: '.'
+  fail-on:
+    description: Minimum severity that fails the step (low, medium, high, critical).
+    required: false
+    default: high
+  exclude:
+    description: Comma- or newline-separated glob patterns to exclude from scanning.
+    required: false
+    default: ''
+  baseline:
+    description: Optional path to a baseline JSON file used to filter known findings.
+    required: false
+    default: ''
+  format:
+    description: Report format (terminal, json, sarif, github, markdown).
+    required: false
+    default: github
+  output:
+    description: Optional file path to write the rendered report instead of stdout.
+    required: false
+    default: ''
+  repository:
+    description: GitHub repository hosting WolfGate release assets.
+    required: false
+    default: AyoubElleuch/WolfGate
+
+runs:
+  using: composite
+  steps:
+    - name: Download and verify WolfGate binary
+      shell: bash
+      env:
+        WG_VERSION: ${{ inputs.version }}
+        WG_REPO: ${{ inputs.repository }}
+      run: |
+        set -euo pipefail
+
+        if [[ ! "$WG_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9]+)*$ ]]; then
+          echo "::error::Invalid WolfGate version tag: $WG_VERSION (expected e.g. v0.1.0)"
+          exit 2
+        fi
+        if [[ ! "$WG_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+          echo "::error::Invalid repository format: $WG_REPO"
+          exit 2
+        fi
+
+        case "${RUNNER_OS:-$(uname -s)}:${RUNNER_ARCH:-$(uname -m)}" in
+          Linux:X64|Linux:x86_64)
+            TARGET="x86_64-unknown-linux-gnu"
+            EXT="tar.gz"
+            BIN_NAME="wolfgate"
+            ;;
+          macOS:ARM64|Darwin:arm64)
+            TARGET="aarch64-apple-darwin"
+            EXT="tar.gz"
+            BIN_NAME="wolfgate"
+            ;;
+          macOS:X64|Darwin:x86_64)
+            TARGET="x86_64-apple-darwin"
+            EXT="tar.gz"
+            BIN_NAME="wolfgate"
+            ;;
+          Windows:X64|MINGW*:x86_64|MSYS*:x86_64)
+            TARGET="x86_64-pc-windows-msvc"
+            EXT="zip"
+            BIN_NAME="wolfgate.exe"
+            ;;
+          *)
+            echo "::error::Unsupported runner platform: ${RUNNER_OS:-unknown}/${RUNNER_ARCH:-unknown}"
+            exit 2
+            ;;
+        esac
+
+        ARCHIVE="wolfgate-${WG_VERSION}-${TARGET}.${EXT}"
+        BASE_URL="https://github.com/${WG_REPO}/releases/download/${WG_VERSION}"
+        WORK_DIR="$(mktemp -d)"
+        trap 'rm -rf "$WORK_DIR"' EXIT
+
+        curl -fsSL --proto '=https' --tlsv1.2 "${BASE_URL}/${ARCHIVE}" -o "${WORK_DIR}/${ARCHIVE}"
+        curl -fsSL --proto '=https' --tlsv1.2 "${BASE_URL}/SHA256SUMS.txt" -o "${WORK_DIR}/SHA256SUMS.txt"
+
+        EXPECTED_LINE="$(awk -v target="$ARCHIVE" '$2 == target' "${WORK_DIR}/SHA256SUMS.txt")"
+        if [[ -z "$EXPECTED_LINE" ]]; then
+          echo "::error::No SHA-256 checksum entry found for ${ARCHIVE} in SHA256SUMS.txt"
+          exit 2
+        fi
+        printf '%s\n' "$EXPECTED_LINE" > "${WORK_DIR}/expected.sha256"
+
+        if command -v sha256sum >/dev/null 2>&1; then
+          (cd "$WORK_DIR" && sha256sum -c expected.sha256)
+        elif command -v shasum >/dev/null 2>&1; then
+          (cd "$WORK_DIR" && shasum -a 256 -c expected.sha256)
+        else
+          echo "::error::Neither sha256sum nor shasum is available on PATH"
+          exit 2
+        fi
+
+        INSTALL_DIR="${RUNNER_TEMP}/wolfgate-${WG_VERSION}"
+        mkdir -p "$INSTALL_DIR"
+        if [[ "$EXT" == "tar.gz" ]]; then
+          tar -C "$WORK_DIR" -xzf "${WORK_DIR}/${ARCHIVE}"
+          cp "${WORK_DIR}/wolfgate-${WG_VERSION}-${TARGET}/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
+          chmod +x "${INSTALL_DIR}/${BIN_NAME}"
+        else
+          unzip -q "${WORK_DIR}/${ARCHIVE}" -d "${WORK_DIR}/unzipped"
+          cp "${WORK_DIR}/unzipped/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
+        fi
+
+        echo "$INSTALL_DIR" >> "$GITHUB_PATH"
+
+    - name: Run WolfGate scan
+      shell: bash
+      env:
+        WG_PATH: ${{ inputs.path }}
+        WG_FAIL_ON: ${{ inputs.fail-on }}
+        WG_EXCLUDE: ${{ inputs.exclude }}
+        WG_BASELINE: ${{ inputs.baseline }}
+        WG_FORMAT: ${{ inputs.format }}
+        WG_OUTPUT: ${{ inputs.output }}
+      run: |
+        set -euo pipefail
+
+        args=(scan "$WG_PATH" --format "$WG_FORMAT" --fail-on "$WG_FAIL_ON")
+
+        if [[ -n "$WG_BASELINE" ]]; then
+          args+=(--baseline "$WG_BASELINE")
+        fi
+
+        if [[ -n "$WG_OUTPUT" ]]; then
+          args+=(--output "$WG_OUTPUT")
+        fi
+
+        if [[ -n "$WG_EXCLUDE" ]]; then
+          while IFS= read -r raw_pattern; do
+            trimmed="${raw_pattern#"${raw_pattern%%[![:space:]]*}"}"
+            trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+            if [[ -n "$trimmed" ]]; then
+              args+=(--exclude "$trimmed")
+            fi
+          done < <(printf '%s\n' "$WG_EXCLUDE" | tr ',' '\n')
+        fi
+
+        wolfgate "${args[@]}"

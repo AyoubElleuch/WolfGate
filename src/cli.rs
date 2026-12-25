@@ -13,6 +13,7 @@ use crate::scanners::db::DbScanner;
 use crate::scanners::deps::DepScanner;
 use crate::scanners::docker::DockerScanner;
 use crate::scanners::iac::IacScanner;
+use crate::scanners::manifest::ManifestScanner;
 use crate::scanners::secrets::SecretScanner;
 use crate::scanners::{
     collect_git_diff_files, filter_findings, run_scanners_on_files, run_scanners_with_excludes,
@@ -42,6 +43,18 @@ const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
     ("GHA-004", "high", "Missing or write-all workflow perms"),
     ("GHA-005", "medium", "Unverified curl/wget piped to shell"),
     ("GHA-006", "high", "Secret interpolated inline in run:"),
+    ("GLCI-001", "medium", "Unpinned GitLab CI container image"),
+    (
+        "GLCI-002",
+        "medium",
+        "Unverified curl/wget piped to shell in GitLab CI",
+    ),
+    ("GLCI-003", "high", "Secret variable echoed in GitLab CI"),
+    (
+        "GLCI-004",
+        "critical",
+        "Untrusted GitLab MR/commit variable in shell",
+    ),
     ("SEC-001", "critical", "Known API key/token prefix"),
     ("SEC-002", "high", "High-entropy secret assignment"),
     ("SEC-003", "high", "Committed private key header"),
@@ -88,6 +101,16 @@ const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
         "IAC-004",
         "high",
         "Open 0.0.0.0/0 Terraform ingress on sensitive port",
+    ),
+    (
+        "PKG-001",
+        "critical",
+        "Install script pipes to shell or uses HTTP tarball",
+    ),
+    (
+        "PKG-002",
+        "high",
+        "Pip extra-index-url or plaintext HTTP index URL",
     ),
 ];
 
@@ -229,6 +252,10 @@ pub enum DbCommand {
         /// Optional custom advisory feed URL.
         #[arg(long)]
         feed: Option<String>,
+
+        /// Restrict update to specific OSV ecosystems (repeatable, e.g. `--ecosystem npm`).
+        #[arg(long)]
+        ecosystem: Vec<String>,
     },
 }
 
@@ -348,6 +375,7 @@ fn build_scanners(cache_dir: &Path) -> Vec<Box<dyn Scanner>> {
         Box::new(DbScanner::new()),
         Box::new(CodeScanner::new()),
         Box::new(CicdScanner::new()),
+        Box::new(ManifestScanner::new()),
         Box::new(DepScanner::from_cache_dir(cache_dir)),
     ]
 }
@@ -358,8 +386,8 @@ pub fn run(cli: Cli) -> u8 {
         Command::Scan(args) => run_scan(args),
         Command::Ci(args) => run_ci(args),
         Command::Db {
-            command: DbCommand::Update { feed },
-        } => run_db_update(feed.as_deref()),
+            command: DbCommand::Update { feed, ecosystem },
+        } => run_db_update(feed.as_deref(), &ecosystem),
         Command::Baseline {
             command:
                 BaselineCommand::Save {
@@ -396,7 +424,7 @@ fn run_scan(args: ScanArgs) -> u8 {
     };
     let cache_dir = resolve_osv_cache_dir(&config);
     if args.update_db {
-        if let Err(err) = db_update::update_cache(&cache_dir, None) {
+        if let Err(err) = db_update::update_cache(&cache_dir, None, &[]) {
             eprintln!("wolfgate error: {err}");
             return EXIT_ERROR;
         }
@@ -469,10 +497,10 @@ fn run_ci(args: CiArgs) -> u8 {
     )
 }
 
-fn run_db_update(feed: Option<&str>) -> u8 {
+fn run_db_update(feed: Option<&str>, ecosystems: &[String]) -> u8 {
     let config = Config::load(Path::new("."));
     let cache_dir = resolve_osv_cache_dir(&config);
-    match db_update::update_cache(&cache_dir, feed) {
+    match db_update::update_cache(&cache_dir, feed, ecosystems) {
         Ok(meta) => {
             println!(
                 "Updated OSV advisory cache in {} ({} advisories from {} source(s))",
@@ -679,6 +707,16 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["wolfgate", "ci", ".", "--format", "markdown"]).is_ok());
         assert!(Cli::try_parse_from(["wolfgate", "db", "update"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "wolfgate",
+            "db",
+            "update",
+            "--ecosystem",
+            "Maven",
+            "--ecosystem",
+            "NuGet"
+        ])
+        .is_ok());
         assert!(Cli::try_parse_from(["wolfgate", "baseline", "save", "."]).is_ok());
         assert!(Cli::try_parse_from(["wolfgate", "init"]).is_ok());
         assert!(Cli::try_parse_from(["wolfgate", "rules", "list"]).is_ok());

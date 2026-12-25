@@ -1,12 +1,14 @@
 //! Offline dependency vulnerability checker against a local OSV cache.
 
+use crate::db_update::{ecosystem_cache_file, is_known_ecosystem_file};
 use crate::model::{compute_fingerprint, Finding, Location, Severity};
 use crate::scanners::Scanner;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Subset of an OSV vulnerability advisory record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,73 +75,105 @@ struct Dependency {
     line: Option<usize>,
 }
 
-/// Scans dependency lockfiles offline against a loaded OSV advisory set.
+#[derive(Debug, Default)]
+struct LazyOsvCache {
+    by_ecosystem: HashMap<String, Vec<OsvAdvisory>>,
+    custom_loaded: bool,
+    custom_advisories: Vec<OsvAdvisory>,
+}
+
+/// Scans dependency lockfiles offline against a loaded or lazily-loaded OSV advisory cache.
 #[derive(Debug, Default)]
 pub struct DepScanner {
-    advisories: Vec<OsvAdvisory>,
+    static_advisories: Vec<OsvAdvisory>,
+    cache_dir: Option<PathBuf>,
+    lazy: Mutex<LazyOsvCache>,
 }
 
 impl DepScanner {
     /// Creates a dependency scanner from an in-memory list of OSV advisories.
     pub fn new(advisories: Vec<OsvAdvisory>) -> Self {
-        Self { advisories }
+        Self {
+            static_advisories: advisories,
+            cache_dir: None,
+            lazy: Mutex::new(LazyOsvCache::default()),
+        }
     }
 
-    /// Loads all `.json` OSV advisory files from `cache_dir`, warning on invalid files.
+    /// Creates a dependency scanner that lazily loads OSV JSON files from `cache_dir`
+    /// only for ecosystems detected in scanned lockfiles.
     pub fn from_cache_dir(cache_dir: &Path) -> Self {
-        if !cache_dir.is_dir() {
-            return Self::default();
+        let dir = cache_dir.is_dir().then(|| cache_dir.to_path_buf());
+        Self {
+            static_advisories: Vec::new(),
+            cache_dir: dir,
+            lazy: Mutex::new(LazyOsvCache::default()),
         }
+    }
 
-        let mut advisories = Vec::new();
-        let Ok(entries) = fs::read_dir(cache_dir) else {
-            return Self::default();
+    fn advisories_for_ecosystem(&self, ecosystem: &str) -> Vec<OsvAdvisory> {
+        let mut combined = self.static_advisories.clone();
+        let Some(cache_dir) = self.cache_dir.as_deref() else {
+            return combined;
         };
 
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let is_json = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-            if !is_json {
-                continue;
-            }
-            if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case("meta.json"))
-            {
-                continue;
-            }
+        let Ok(mut cache) = self.lazy.lock() else {
+            return combined;
+        };
 
-            let Ok(raw) = fs::read_to_string(&path) else {
-                eprintln!("wolfgate warning: failed to read {}", path.display());
-                continue;
-            };
+        let eco_key = ecosystem.to_ascii_lowercase();
+        if !cache.by_ecosystem.contains_key(&eco_key) {
+            let mut loaded = Vec::new();
+            if let Some(file_name) = ecosystem_cache_file(ecosystem) {
+                let path = cache_dir.join(file_name);
+                if path.is_file() {
+                    load_osv_json_file(&path, &mut loaded);
+                }
+            }
+            cache.by_ecosystem.insert(eco_key.clone(), loaded);
+        }
 
-            if let Ok(list) = serde_json::from_str::<Vec<OsvAdvisory>>(&raw) {
-                advisories.extend(list);
-            } else if let Ok(single) = serde_json::from_str::<OsvAdvisory>(&raw) {
-                advisories.push(single);
-            } else {
-                eprintln!(
-                    "wolfgate warning: invalid OSV JSON skipped: {}",
-                    path.display()
-                );
+        if !cache.custom_loaded {
+            cache.custom_loaded = true;
+            if let Ok(entries) = fs::read_dir(cache_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let is_json = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+                    if !is_json {
+                        continue;
+                    }
+                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if name.eq_ignore_ascii_case("meta.json") || is_known_ecosystem_file(name) {
+                        continue;
+                    }
+                    load_osv_json_file(&path, &mut cache.custom_advisories);
+                }
             }
         }
 
-        Self::new(advisories)
+        if let Some(eco_advs) = cache.by_ecosystem.get(&eco_key) {
+            combined.extend(eco_advs.iter().cloned());
+        }
+        combined.extend(cache.custom_advisories.iter().cloned());
+        combined
     }
 
-    fn match_dependency(&self, file_str: &str, dep: &Dependency) -> Vec<Finding> {
+    fn match_dependency(
+        advisories: &[OsvAdvisory],
+        file_str: &str,
+        dep: &Dependency,
+    ) -> Vec<Finding> {
         let mut findings = Vec::new();
 
-        for adv in &self.advisories {
+        for adv in advisories {
             for affected in &adv.affected {
                 if !affected
                     .package
@@ -197,32 +231,59 @@ impl Scanner for DepScanner {
     }
 
     fn scan_file(&self, path: &Path, content: &str) -> Vec<Finding> {
-        if self.advisories.is_empty() {
+        if self.static_advisories.is_empty() && self.cache_dir.is_none() {
             return Vec::new();
         }
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             return Vec::new();
         };
 
-        let deps = match file_name {
-            "Cargo.lock" => parse_toml_package_lock(content, "crates.io"),
-            "poetry.lock" | "uv.lock" => parse_toml_package_lock(content, "PyPI"),
-            "package-lock.json" => parse_package_lock(path, content),
-            "requirements.txt" => parse_requirements_txt(content),
-            "go.sum" => parse_go_sum(content),
-            "pnpm-lock.yaml" => parse_pnpm_lock(path, content),
-            "yarn.lock" => parse_yarn_lock(content),
-            "Gemfile.lock" => parse_gemfile_lock(content),
-            "composer.lock" => parse_composer_lock(path, content),
+        let (ecosystem, deps) = match file_name {
+            "Cargo.lock" => ("crates.io", parse_toml_package_lock(content, "crates.io")),
+            "poetry.lock" | "uv.lock" => ("PyPI", parse_toml_package_lock(content, "PyPI")),
+            "package-lock.json" => ("npm", parse_package_lock(path, content)),
+            "requirements.txt" => ("PyPI", parse_requirements_txt(content)),
+            "go.sum" => ("Go", parse_go_sum(content)),
+            "pnpm-lock.yaml" => ("npm", parse_pnpm_lock(path, content)),
+            "yarn.lock" => ("npm", parse_yarn_lock(content)),
+            "Gemfile.lock" => ("RubyGems", parse_gemfile_lock(content)),
+            "composer.lock" => ("Packagist", parse_composer_lock(path, content)),
+            "gradle.lockfile" => ("Maven", parse_gradle_lockfile(content)),
+            "packages.lock.json" => ("NuGet", parse_nuget_packages_lock(path, content)),
             _ => return Vec::new(),
         };
+
+        if deps.is_empty() {
+            return Vec::new();
+        }
+        let advisories = self.advisories_for_ecosystem(ecosystem);
+        if advisories.is_empty() {
+            return Vec::new();
+        }
 
         let file_str = path.to_string_lossy().replace('\\', "/");
         let mut findings = Vec::new();
         for dep in &deps {
-            findings.extend(self.match_dependency(&file_str, dep));
+            findings.extend(Self::match_dependency(&advisories, &file_str, dep));
         }
         findings
+    }
+}
+
+fn load_osv_json_file(path: &Path, out: &mut Vec<OsvAdvisory>) {
+    let Ok(raw) = fs::read_to_string(path) else {
+        eprintln!("wolfgate warning: failed to read {}", path.display());
+        return;
+    };
+    if let Ok(list) = serde_json::from_str::<Vec<OsvAdvisory>>(&raw) {
+        out.extend(list);
+    } else if let Ok(single) = serde_json::from_str::<OsvAdvisory>(&raw) {
+        out.push(single);
+    } else {
+        eprintln!(
+            "wolfgate warning: invalid OSV JSON skipped: {}",
+            path.display()
+        );
     }
 }
 
@@ -612,6 +673,82 @@ fn parse_composer_lock(path: &Path, content: &str) -> Vec<Dependency> {
     deps
 }
 
+fn parse_gradle_lockfile(content: &str) -> Vec<Dependency> {
+    let mut seen = HashSet::new();
+    let mut deps = Vec::new();
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() || line.starts_with("empty=") {
+            continue;
+        }
+        let coord = line.split('=').next().unwrap_or("").trim();
+        let mut parts = coord.split(':');
+        let (Some(group), Some(artifact), Some(version)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if group.is_empty() || artifact.is_empty() || version.is_empty() {
+            continue;
+        }
+        let name = format!("{group}:{artifact}");
+        if seen.insert((name.clone(), version.to_string())) {
+            deps.push(Dependency {
+                ecosystem: "Maven",
+                name,
+                version: version.to_string(),
+                line: Some(idx + 1),
+            });
+        }
+    }
+
+    deps
+}
+
+fn parse_nuget_packages_lock(path: &Path, content: &str) -> Vec<Dependency> {
+    let parsed: Value = match serde_json::from_str(content) {
+        Ok(val) => val,
+        Err(err) => {
+            eprintln!(
+                "wolfgate warning: failed to parse {}: {err}",
+                path.display()
+            );
+            return Vec::new();
+        }
+    };
+
+    let Some(frameworks) = parsed.get("dependencies").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+
+    let mut seen = HashSet::new();
+    let mut deps = Vec::new();
+    for pkgs in frameworks.values() {
+        let Some(pkg_map) = pkgs.as_object() else {
+            continue;
+        };
+        for (name, info) in pkg_map {
+            let Some(version) = info.get("resolved").and_then(Value::as_str) else {
+                continue;
+            };
+            if !name.is_empty()
+                && !version.is_empty()
+                && seen.insert((name.clone(), version.to_string()))
+            {
+                deps.push(Dependency {
+                    ecosystem: "NuGet",
+                    name: name.clone(),
+                    version: version.to_string(),
+                    line: None,
+                });
+            }
+        }
+    }
+
+    deps
+}
+
 /// Returns `Some(optional_fixed_version)` if `version` is affected, or `None` if unaffected.
 fn matching_fixed_version(affected: &OsvAffected, version: &str) -> Option<Option<String>> {
     if affected
@@ -931,6 +1068,60 @@ DEPENDENCIES
         assert!(scanner
             .scan_file(Path::new("composer.lock"), "{invalid json")
             .is_empty());
+    }
+
+    #[test]
+    fn matches_gradle_and_nuget_lockfiles_and_lazy_loads_ecosystems() {
+        let scanner = DepScanner::new(vec![
+            sample_advisory(
+                "GHSA-mvn-1",
+                "Maven",
+                "com.fasterxml.jackson.core:jackson-databind",
+                "2.14.2",
+            ),
+            sample_advisory("GHSA-nuget-1", "NuGet", "Newtonsoft.Json", "13.0.2"),
+        ]);
+
+        let gradle_lock = "\
+# Gradle lockfile
+com.fasterxml.jackson.core:jackson-databind:2.14.0=compileClasspath,runtimeClasspath
+org.slf4j:slf4j-api:2.0.7=compileClasspath
+empty=
+";
+        let mvn_findings = scanner.scan_file(Path::new("gradle.lockfile"), gradle_lock);
+        assert_eq!(mvn_findings.len(), 1);
+        assert_eq!(mvn_findings[0].id, "GHSA-mvn-1");
+        assert_eq!(mvn_findings[0].location.line, Some(2));
+
+        let nuget_lock = r#"{
+            "version": 1,
+            "dependencies": {
+                "net8.0": {
+                    "Newtonsoft.Json": { "type": "Direct", "resolved": "13.0.1" },
+                    "Serilog": { "type": "Direct", "resolved": "3.1.1" }
+                }
+            }
+        }"#;
+        let nuget_findings = scanner.scan_file(Path::new("packages.lock.json"), nuget_lock);
+        assert_eq!(nuget_findings.len(), 1);
+        assert_eq!(nuget_findings[0].id, "GHSA-nuget-1");
+
+        let tmp = std::env::temp_dir().join("wolfgate_test_lazy_osv");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp dir");
+        fs::write(
+            tmp.join("maven.json"),
+            r#"[{"id":"GHSA-lazy-mvn","affected":[{"package":{"ecosystem":"Maven","name":"org.demo:lib"},"versions":["1.0.0"]}]}]"#,
+        )
+        .expect("write maven cache");
+        fs::write(tmp.join("npm.json"), "{invalid json").expect("write broken npm cache");
+
+        let lazy_scanner = DepScanner::from_cache_dir(&tmp);
+        let lazy_findings =
+            lazy_scanner.scan_file(Path::new("gradle.lockfile"), "org.demo:lib:1.0.0=compile\n");
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(lazy_findings.len(), 1);
+        assert_eq!(lazy_findings[0].id, "GHSA-lazy-mvn");
     }
 
     #[test]

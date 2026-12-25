@@ -7,6 +7,8 @@ pub mod db;
 pub mod deps;
 pub mod docker;
 pub mod iac;
+pub mod manifest;
+pub mod routes;
 pub mod secrets;
 
 use crate::config::matches_any_glob;

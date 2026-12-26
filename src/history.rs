@@ -54,7 +54,7 @@ impl Default for HistoryLimits {
 ///
 /// Streams `git log -p -U0 --no-merges --no-ext-diff --no-textconv --no-color`, skips
 /// binary and oversized (>2 MiB) file diffs, enforces 64 MiB total diff and 500 finding
-/// caps with a stderr notice, deduplicates `(rule, commit, path, masked_evidence)`, and
+/// caps with a stderr notice, deduplicates `(rule, commit, path, line, masked_evidence)`, and
 /// masks all evidence (including custom rules).
 pub fn scan_history(target: &Path, options: &HistoryOptions) -> Result<Vec<Finding>, String> {
     scan_history_with_limits(target, options, HistoryLimits::default())
@@ -142,9 +142,10 @@ fn scan_history_with_limits(
     let mut read_err: Option<String> = None;
     let mut line_buf = Vec::new();
 
+    let line_cap = limits.max_file_diff_bytes.max(128);
     loop {
         let (read_bytes, truncated_line) =
-            match read_bounded_line(&mut reader, &mut line_buf, limits.max_file_diff_bytes) {
+            match read_bounded_line(&mut reader, &mut line_buf, line_cap) {
                 Ok(res) => res,
                 Err(err) => {
                     read_err = Some(format!("failed to read git log stream: {err}"));
@@ -240,7 +241,6 @@ fn scan_history_with_limits(
 
         let path = Path::new(file_path);
         let short_commit = &current_commit[..current_commit.len().min(12)];
-        let display_file = format!("{short_commit}:{file_path}");
 
         let mut line_findings = secret_scanner.scan_file(path, added_line);
         if let Some(custom) = &custom_scanner {
@@ -258,10 +258,14 @@ fn scan_history_with_limits(
             if !seen.insert(dedupe_key) {
                 continue;
             }
-            finding.location.file = display_file.clone();
+            finding.location.file = file_path.to_string();
             finding.location.line = Some(line_no);
-            finding.fingerprint =
-                compute_fingerprint(&finding.id, &finding.location.file, &finding.evidence);
+            finding.description = format!("[commit {short_commit}] {}", finding.description);
+            finding.fingerprint = compute_fingerprint(
+                &finding.id,
+                &format!("{current_commit}:{file_path}"),
+                &finding.evidence,
+            );
             findings.push(finding);
 
             if findings.len() >= limits.max_findings {
@@ -578,7 +582,7 @@ mod tests {
         assert_eq!(all_refs.len(), 2);
         assert!(all_refs
             .iter()
-            .any(|f| f.location.file.ends_with(":side file.txt")));
+            .any(|f| f.location.file == "side file.txt" && f.description.starts_with("[commit ")));
         let all_json = serde_json::to_string(&all_refs).expect("serialize all_refs");
         assert!(!all_json.contains(&side_secret));
 
@@ -622,7 +626,7 @@ mod tests {
                 rules_dir: None,
             },
             HistoryLimits {
-                max_file_diff_bytes: 32,
+                max_file_diff_bytes: 80,
                 max_total_diff_bytes: 1024 * 1024,
                 max_findings: 10,
             },

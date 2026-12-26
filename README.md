@@ -1,69 +1,175 @@
-<p align="center">
-  <img src="wolfgate-logo.svg" alt="WolfGate logo" width="160" />
-</p>
+<div align="center">
+
+<img src="wolfgate-logo.svg" alt="WolfGate logo" width="140" />
 
 # WolfGate
 
-WolfGate is an offline-first security scanner CLI written in Rust, Bash, and YAML. It scans repositories, APIs, databases, containers, dependencies, secrets, and CI/CD workflows without cloud AI API keys or code uploads.
+**Fast, offline-first security scanner CLI for code, secrets, containers, IaC, dependencies, and CI/CD pipelines.**
+
+Zero cloud AI API keys. Zero source-code uploads. Always masks secrets.
+
+[![Release](https://img.shields.io/github/v/release/AyoubElleuch/WolfGate?display_name=tag)](https://github.com/AyoubElleuch/WolfGate/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](Cargo.toml)
+
+[Quick Start](#quick-start) · [AI Agent Prompt](#use-with-an-ai-coding-agent) · [What It Checks](#what-it-checks) · [Benchmarks](#public-benchmark-results) · [CI & Hooks](#ci-github-action--pre-commit)
+
+</div>
+
+---
+
+<p align="center">
+  <img src="docs/images/wolfgate-scan-findings.png" alt="WolfGate terminal scan output with masked secrets and severity breakdown" width="820" />
+</p>
+
+<details>
+<summary>View clean scan output</summary>
+<p align="center">
+  <img src="docs/images/wolfgate-scan-clean.png" alt="WolfGate clean repository scan output" width="820" />
+</p>
+</details>
+
+---
+
+## Why WolfGate
+
+- **Runs 100% locally:** Written in Rust with deterministic graph, taint, regex, entropy, and lockfile engines. No cloud LLM API keys or telemetry.
+- **Masks secrets everywhere:** Terminal, JSON, SARIF, Markdown, GitHub annotations, and Git history output redact matched credentials (e.g. `AKIA****XY`, `v99x****jH`).
+- **One binary, full stack:** Scans source code, Git history, staged index blobs, Dockerfiles, Compose, Kubernetes, Terraform, 12 lockfile formats, GitHub Actions, and GitLab CI.
+- **Defensive and non-destructive:** Static analysis by default; optional live URL probing (`wolfgate probe`) is read-only and requires `--authorized`.
+
+---
+
+## Quick Start
+
+### Install
+
+**Option 1 — Prebuilt binary (Linux, macOS, Windows):**  
+Download the archive and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/AyoubElleuch/WolfGate/releases).
+
+**Option 2 — Build from source with Cargo:**
+```bash
+cargo install --git https://github.com/AyoubElleuch/WolfGate.git
+```
+
+### Run your first scan
+
+```bash
+# Scan the current repository
+wolfgate scan .
+
+# Scan only files staged in the Git index (ignores unstaged edits)
+wolfgate scan . --staged
+
+# Scan only files changed since origin/main
+wolfgate scan . --diff origin/main
+
+# Scan Git commit history offline for leaked secrets
+wolfgate history . --depth 200
+```
+
+---
+
+## Use with an AI Coding Agent
+
+Copy and paste the prompt below into any AI coding agent (Claude Code, Cursor, Codex, Antigravity, Gemini CLI, etc.). It installs WolfGate if needed, runs a local scan in your terminal, **critically verifies every finding against the real code**, filters out false positives, and fixes only confirmed true positives.
+
+```text
+Run a local security audit of this repository using WolfGate and verify every finding before making changes:
+
+1. Check if `wolfgate` is installed on PATH. If not, install it from source with:
+   `cargo install --git https://github.com/AyoubElleuch/WolfGate.git`
+2. Run `wolfgate scan . --fail-on high` in the terminal (and `wolfgate history . --depth 100` if this is a Git repo). Show me the masked terminal summary.
+3. For every reported finding, open the referenced file and inspect the surrounding code, auth middleware, config, and call sites before taking any action.
+4. Classify each finding as:
+   - TRUE POSITIVE: real, reachable security risk in this codebase. Explain why it matters.
+   - FALSE POSITIVE: safe pattern, test fixture, dead code, or mitigated externally. Explain why it is safe.
+5. Do NOT edit code for false positives. Fix ONLY confirmed true positives with minimal, idiomatic changes. For intentional safe exceptions, ask me before adding a `wolfgate:ignore <RULE-ID>` comment.
+6. Re-run `wolfgate scan .` and the project's existing tests after fixing true positives, and report a final table of Fixed True Positives vs. Ignored False Positives.
+7. Keep all secrets masked as printed by WolfGate—never echo raw credentials or upload code off-machine.
+```
+
+---
 
 ## What It Checks
 
-- **Secrets:** Known key prefixes (cloud, AI, package registry, and Git providers), high-entropy strings, and private key headers. Output always masks secret values (e.g. `AKIA****XY`).
-- **Docker and `.env`:** Root `USER`, `:latest` base images, `ADD` URLs, and committed `.env` files with values.
-- **Infrastructure as Code (IaC):** Docker Compose `privileged: true`, `network_mode: host`, and `docker.sock` mounts (`IAC-001`), Kubernetes `privileged`, `runAsUser: 0`, `hostNetwork`, `hostPID`, and wildcard RBAC rules (`IAC-002`), plus Terraform `.tf` public S3 ACLs, `storage_encrypted = false` (`IAC-003`), and `0.0.0.0/0` ingress on SSH/RDP/DB ports (`IAC-004`).
-- **API and session security:** Plain `http://` endpoints, disabled TLS checks, permissive CORS, missing rate limits or timeouts, weak JWT settings, missing cookie flags (`HttpOnly`, `Secure`, `SameSite`), tokens in URLs or logs, and unguarded Express, FastAPI, Flask, Next.js App Router, Rails, Go (`gin`/`echo`/`chi`), and Laravel routes (`AUTH-004` scans each route file locally and does not trace external Next.js `middleware.ts` guards; use `// wolfgate:ignore AUTH-004` when auth is enforced externally).
-- **Database configs and SQL:** Missing TLS (`sslmode=require`), publicly bound ports, default credentials, broad grants or missing RLS, string-interpolated SQL, and missing query timeouts or pool caps.
-- **Dependencies:** Offline lockfile checks (`Cargo.lock`, `package-lock.json`, `requirements.txt`, `poetry.lock`, `uv.lock`, `go.sum`, `pnpm-lock.yaml`, `yarn.lock`, `Gemfile.lock`, `composer.lock`, `gradle.lockfile`, `packages.lock.json`) with lazy per-ecosystem OSV JSON cache loading.
-- **GitHub Actions & GitLab CI:** GitHub Actions attack-path chains (`pull_request_target`), untrusted `${{ github.event.* }}` interpolation in `run:` blocks, unpinned actions, broad `permissions:`, `curl | bash`, and inline secret echoes (`GHA-001`..`006`), plus GitLab CI `.gitlab-ci.yml` unpinned images, `curl | bash`, echoed secrets, and untrusted MR/commit variables (`GLCI-001`..`004`).
-- **Dangerous code sinks:** Command injection, unsafe eval/deserialization, unescaped HTML/XSS sinks, and broken ciphers (ECB, RC4, DES, `createCipher`) across JS/TS, Python, Go, Rust, Java, PHP, Ruby, and C#.
+| Category | Rule IDs | Highlights |
+| :--- | :--- | :--- |
+| **Secrets & History** | `SEC-001`..`003` | Cloud, AI, Git, and registry key prefixes, high-entropy assignments, PEM private keys, and offline Git commit history (`wolfgate history`) |
+| **CI/CD Pipelines** | `GHA-001`..`006`, `GLCI-001`..`004` | `pull_request_target` attack-path graph (`petgraph`), untrusted `${{ github.event.* }}` shell taint, unpinned actions, broad `permissions:`, `curl \| bash`, inline secret echoes, and GitLab CI checks |
+| **API & Auth** | `API-001`..`003`, `AUTH-001`..`004` | Plain `http://` endpoints, disabled TLS checks, wildcard CORS, weak JWTs, insecure cookie flags, tokens in URLs/logs, and unguarded Express, FastAPI, Flask, Next.js App Router, Rails, Go (`gin`/`echo`/`chi`), and Laravel routes |
+| **Database & SQL** | `DB-001`..`005` | Missing DB TLS (`sslmode=require`), publicly bound DB ports, admin roles, missing RLS / `GRANT ALL`, string-interpolated SQL, and disabled timeouts/pool caps |
+| **Code Sinks** | `CODE-001`..`004` | Command injection, unsafe `eval`/deserialization (`yaml.load`, `pickle`, `unserialize`), XSS sinks (`innerHTML`, `dangerouslySetInnerHTML`), and broken ciphers (ECB, RC4, DES) across JS/TS, Python, Go, Rust, Java, PHP, Ruby, and C# |
+| **Docker & IaC** | `DOC-001`..`004`, `IAC-001`..`004` | Root `USER`, `:latest` base images, `ADD` URLs, committed `.env` files, Compose `privileged`/`docker.sock`, Kubernetes `runAsUser: 0`/wildcard RBAC, Terraform public S3, unencrypted storage, and `0.0.0.0/0` SSH/RDP/DB ingress |
+| **Dependencies & Supply Chain** | `OSV-*`, `PKG-001`..`002` | Offline OSV CVE checks across 12 lockfiles (`Cargo.lock`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `requirements.txt`, `poetry.lock`, `uv.lock`, `go.sum`, `Gemfile.lock`, `composer.lock`, `gradle.lockfile`, `packages.lock.json`) plus malicious install scripts and `pip` extra-index risks |
 
-## Rules
+> **Known limitation (`AUTH-004`):** Route checks inspect each route file locally and do not yet trace external Next.js `middleware.ts` guards. Add `// wolfgate:ignore AUTH-004` when auth is enforced externally.
 
-- Runs locally with zero cloud LLM API keys.
-- Never sends source code or secrets off the machine.
-- Defensive and non-destructive only. Optional live checks target authorized staging URLs with read-only requests.
+---
 
-## Usage
+## Public Benchmark Results
+
+Evaluated against 4 pinned public vulnerable repositories (OWASP Juice Shop, OWASP PyGoat, Bridgecrew TerraGoat, StepSecurity GitHub Actions Goat) using `examples/benchmark.rs`:
+
+| Metric | Baseline | Calibrated | Delta |
+| :--- | ---: | ---: | ---: |
+| **Precision** | 72.3% | **91.8%** | +19.5 pp |
+| **Recall** | 98.8% | **99.4%** | +0.6 pp |
+| **F1 Score** | 83.5% | **95.5%** | +12.0 pp |
+| **False Positives** | 64 | **15** | -76.6% |
+| **Secret Leaks in Output** | 0 | **0** | PASS |
+| **Total Scan Time (4 repos)** | 2,753 ms | **2,813 ms** | — |
+
+Full per-repository metrics and expectations are in [benchmarks/public/baseline-results.md](benchmarks/public/baseline-results.md).
+
+---
+
+## CLI Reference
 
 ```bash
-wolfgate scan .
-wolfgate scan . --format json --output report.json
+# Formats: terminal (default), json, sarif, github, markdown
 wolfgate scan . --format sarif --output wolfgate.sarif
-wolfgate scan . --baseline .wolfgate-baseline.json --fail-on high
-wolfgate scan . --category db --skip-rule DB-001
 wolfgate scan . --format github
 wolfgate scan . --format markdown
+
+# Baselines, filtering, and custom YAML rules
+wolfgate baseline save . --exclude "tests/fixtures/**"
+wolfgate scan . --baseline .wolfgate-baseline.json --fail-on high
+wolfgate scan . --category db --skip-rule DB-001
+wolfgate scan . --rules-dir ./custom-rules
+
+# Git-aware and history scanning
 wolfgate scan . --staged
 wolfgate scan . --diff origin/main
+wolfgate history . --depth 200 --all
+
+# CI/CD-only, offline OSV cache, read-only live probe, and optional local-LLM summary
 wolfgate ci . --format sarif --output ci.sarif
 wolfgate db update
-wolfgate baseline save . --exclude "tests/fixtures/**"
 wolfgate probe https://staging.example.com --authorized --expect-auth
+wolfgate scan . --llm-summary --llm-url http://127.0.0.1:11434 --llm-model llama3.2
 wolfgate rules list
 ```
 
-To ignore an intentional finding, add a comment containing `wolfgate:ignore <RULE-ID>` on the
-finding's line or on a comment-only line immediately before it. A trailing comment applies only
-to its own line. Multiple rule IDs may follow the directive, separated by spaces or commas.
-`--skip-rule` skips rule IDs for one `scan`, `--category` keeps only matching categories, and
-`.wolfgate.toml` `ignore_rules = ["SEC-001"]` skips rules in every scan command.
-`--format github` emits escaped workflow commands for inline annotations. GitHub caps annotation
-display at 10 errors and 10 warnings per step, so large reports may be truncated in the PR view.
-`--format markdown` prints a summary table for `$GITHUB_STEP_SUMMARY` or PR comments.
+- **Local web viewer:** Open `viewer/` to inspect JSON or SARIF reports offline in a read-only browser UI (see [viewer/README.md](viewer/README.md)).
+- **Inline ignores:** Add a comment containing `wolfgate:ignore <RULE-ID>` on the finding's line or on a comment-only line immediately above it. Multiple rule IDs can be separated by spaces or commas.
+- **Project config:** Run `wolfgate init` to generate `.wolfgate.toml` (`exclude`, `ignore_rules`, `rules_dir`, `osv_cache_dir`).
 
-### Automation Scripts
+### Exit Codes
 
-```bash
-./scripts/install-hooks.sh         # Install Git pre-commit hook for staged files
-./scripts/run-ci-local.sh -n       # Dry-run GitHub Actions locally via Docker + act (dummy secrets only)
-./scripts/package-release.sh v0.1.0 x86_64-unknown-linux-gnu dist
-```
+| Code | Meaning |
+| :---: | :--- |
+| `0` | Clean — no findings at or above `--fail-on` (default `high`) |
+| `1` | Findings at or above `--fail-on` |
+| `2` | Runtime, config, or invalid argument error |
 
-Pushing a `v*` git tag runs `.github/workflows/release.yml`, which builds Linux (`x86_64`), macOS (`aarch64` and `x86_64`), and Windows (`x86_64`) release archives with a verified `SHA256SUMS.txt` file attached to the GitHub Release.
+---
 
-### Reusable GitHub Action
+## CI, GitHub Action & Pre-Commit
 
-Use `action.yml` in a workflow (pin the action to a full 40-character commit SHA and set a pinned `version` tag):
+### GitHub Actions (Reusable Action)
+
+Pin to a full 40-character commit SHA and pass a pinned release `version`:
 
 ```yaml
 - name: Run WolfGate
@@ -76,11 +182,9 @@ Use `action.yml` in a workflow (pin the action to a full 40-character commit SHA
       tests/fixtures/**
 ```
 
-The action downloads the matching release archive, verifies its SHA-256 checksum against `SHA256SUMS.txt`, and runs `wolfgate scan`. Optional inputs: `path`, `baseline`, and `output`.
+The action downloads the matching release archive, verifies its SHA-256 checksum against `SHA256SUMS.txt`, and runs `wolfgate scan`.
 
 ### `pre-commit` Framework
-
-With `wolfgate` installed on `PATH`, add this to `.pre-commit-config.yaml`:
 
 ```yaml
 repos:
@@ -90,30 +194,16 @@ repos:
       - id: wolfgate
 ```
 
-### Exit Codes
+### Local Hook & CI Dry-Run Scripts
 
-- `0` — Clean (no findings at or above `--fail-on`, default `high`).
-- `1` — Findings at or above `--fail-on`.
-- `2` — Runtime, config, or argument error.
-
-## Use with an AI Coding Agent
-
-Copy and paste this prompt into your AI coding agent or CLI harness to install WolfGate, scan the current repository locally, and review findings without exposing raw secrets:
-
-```text
-Install and run WolfGate locally against this repository:
-1. Check if `wolfgate` is on PATH. If not, install it from source with:
-   `cargo install --git https://github.com/AyoubElleuch/WolfGate.git`
-2. Run `wolfgate scan . --fail-on high` in the terminal (add `--exclude` for any intentional test fixtures).
-3. Summarize the findings by severity with file paths, line numbers, risk explanation, and concrete fixes.
-4. Keep all secrets masked as printed by WolfGate—never read or echo raw credential values.
-5. Do not upload code or secrets to any external service.
+```bash
+./scripts/install-hooks.sh         # Install Git pre-commit hook using `wolfgate scan --staged`
+./scripts/run-ci-local.sh -n       # Dry-run GitHub Actions locally via Docker + act (dummy secrets only)
 ```
 
-## Status
+---
 
-Phases 1–3.5 are complete (core scanners, offline CI/CD engine, baseline diff, SARIF 2.1.0, GitHub annotations/Markdown, inline ignore directives, multi-language code sinks, Docker Compose/Kubernetes/Terraform IaC, extended lockfile support, git-aware `--diff`/`--staged` scanning, hooks, local Docker/act dry-run, local OSV updater, and optional read-only live URL probe). Phase 4 extensibility and Phase 5 real-world benchmarking are next.
+## Security & License
 
-## License
-
-MIT. See [LICENSE](LICENSE).
+- **Security policy:** See [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
+- **License:** MIT — see [LICENSE](LICENSE).

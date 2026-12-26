@@ -136,13 +136,21 @@ fn scan_history_with_limits(
     let mut total_diff_bytes: usize = 0;
     let mut in_hunk = false;
     let mut skip_file = false;
+    let mut skipped_oversized: usize = 0;
+    let mut counted_oversized_for_file = false;
     let mut stopped_early = false;
+    let mut read_err: Option<String> = None;
     let mut line_buf = Vec::new();
 
     loop {
         let (read_bytes, truncated_line) =
-            read_bounded_line(&mut reader, &mut line_buf, limits.max_file_diff_bytes)
-                .map_err(|err| format!("failed to read git log stream: {err}"))?;
+            match read_bounded_line(&mut reader, &mut line_buf, limits.max_file_diff_bytes) {
+                Ok(res) => res,
+                Err(err) => {
+                    read_err = Some(format!("failed to read git log stream: {err}"));
+                    break;
+                }
+            };
         if read_bytes == 0 {
             break;
         }
@@ -154,6 +162,7 @@ fn scan_history_with_limits(
             file_diff_bytes = 0;
             in_hunk = false;
             skip_file = false;
+            counted_oversized_for_file = false;
             continue;
         }
 
@@ -173,11 +182,16 @@ fn scan_history_with_limits(
             file_diff_bytes = read_bytes;
             in_hunk = false;
             skip_file = false;
+            counted_oversized_for_file = false;
             continue;
         }
 
         file_diff_bytes = file_diff_bytes.saturating_add(read_bytes);
         if truncated_line || file_diff_bytes > limits.max_file_diff_bytes {
+            if !counted_oversized_for_file {
+                skipped_oversized = skipped_oversized.saturating_add(1);
+                counted_oversized_for_file = true;
+            }
             skip_file = true;
             continue;
         }
@@ -265,7 +279,7 @@ fn scan_history_with_limits(
     }
 
     drop(reader);
-    if stopped_early {
+    if stopped_early || read_err.is_some() {
         let _ = child.kill();
         let _ = child.wait();
         let _ = stderr_handle.join();
@@ -278,6 +292,14 @@ fn scan_history_with_limits(
             let stderr = String::from_utf8_lossy(&stderr_bytes);
             return Err(format!("git log failed: {}", stderr.trim()));
         }
+    }
+    if let Some(err) = read_err {
+        return Err(err);
+    }
+    if skipped_oversized > 0 {
+        eprintln!(
+            "wolfgate notice: skipped {skipped_oversized} oversized file diff(s) in history scan"
+        );
     }
 
     findings.sort_by(|a, b| {
@@ -398,6 +420,8 @@ fn parse_commit_marker(line: &[u8]) -> Option<&str> {
 fn parse_diff_target_path(line: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(trim_line_end(line)).ok()?;
     let raw = text.strip_prefix("+++ ")?;
+    // Git appends a trailing tab when the path contains spaces.
+    let raw = raw.strip_suffix('\t').unwrap_or(raw);
     if raw == "/dev/null" {
         return None;
     }
@@ -518,15 +542,15 @@ mod tests {
             .iter()
             .any(|f| f.id == "CUSTOM-001" && f.evidence == "MYAP****56"));
 
-        // Unmerged side branch commit is only seen with `--all`.
+        // Unmerged side branch commit (with spaces in filename) is only seen with `--all`.
         run_git(&repo, &["checkout", "-b", "side"]);
         let side_secret = ["ghp_", "1234567890abcdef1234567890abcdef1234"].concat();
         fs::write(
-            repo.join("side.txt"),
+            repo.join("side file.txt"),
             format!("token = \"{side_secret}\"\n"),
         )
         .expect("write side secret");
-        run_git(&repo, &["add", "side.txt"]);
+        run_git(&repo, &["add", "side file.txt"]);
         run_git(&repo, &["commit", "-m", "side secret"]);
         run_git(&repo, &["checkout", "-"]);
 
@@ -551,6 +575,9 @@ mod tests {
         )
         .expect("all refs scan");
         assert_eq!(all_refs.len(), 2);
+        assert!(all_refs
+            .iter()
+            .any(|f| f.location.file.ends_with(":side file.txt")));
         let all_json = serde_json::to_string(&all_refs).expect("serialize all_refs");
         assert!(!all_json.contains(&side_secret));
 

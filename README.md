@@ -6,7 +6,7 @@
 
 **Fast, offline-first security scanner CLI for code, secrets, containers, IaC, dependencies, and CI/CD pipelines.**
 
-Zero cloud AI API keys. Zero source-code uploads. Always masks secrets.
+Runs locally with no cloud AI API keys or source-code uploads, and masks secrets in every output format.
 
 [![Release](https://img.shields.io/github/v/release/AyoubElleuch/WolfGate?display_name=tag)](https://github.com/AyoubElleuch/WolfGate/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -35,7 +35,7 @@ Zero cloud AI API keys. Zero source-code uploads. Always masks secrets.
 
 - **Runs 100% locally:** Written in Rust with deterministic graph, taint, regex, entropy, and lockfile engines. No cloud LLM API keys or telemetry.
 - **Masks secrets everywhere:** Terminal, JSON, SARIF, Markdown, GitHub annotations, and Git history output redact matched credentials (e.g. `AKIA****XY`, `v99x****jH`).
-- **One binary, full stack:** Scans source code, Git history, staged index blobs, Dockerfiles, Compose, Kubernetes, Terraform, 12 lockfile formats, GitHub Actions, and GitLab CI.
+- **Single binary:** Scans source code, Git history, staged index blobs, Dockerfiles, Compose, Kubernetes, Terraform, 12 lockfile formats, GitHub Actions, and GitLab CI.
 - **Defensive and non-destructive:** Static analysis by default; optional live URL probing (`wolfgate probe`) is read-only and requires `--authorized`.
 
 ---

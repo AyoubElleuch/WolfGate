@@ -594,7 +594,7 @@ fn run_history(args: HistoryArgs) -> u8 {
         rules_dir: rules_dir.map(Path::to_path_buf),
     };
     let findings = match history::scan_history(&args.path, &options) {
-        Ok(findings) => findings,
+        Ok(findings) => filter_findings(findings, &config.ignore_rules, &[]),
         Err(err) => {
             eprintln!("wolfgate error: {err}");
             return EXIT_ERROR;

@@ -128,7 +128,7 @@ fn scan_history_with_limits(
     let mut reader = BufReader::new(stdout);
 
     let mut findings = Vec::new();
-    let mut seen: HashSet<(String, String, String, String)> = HashSet::new();
+    let mut seen: HashSet<(String, String, String, usize, String)> = HashSet::new();
     let mut current_commit = String::new();
     let mut current_file: Option<String> = None;
     let mut current_line: usize = 0;
@@ -252,6 +252,7 @@ fn scan_history_with_limits(
                 finding.id.clone(),
                 current_commit.clone(),
                 file_path.to_string(),
+                line_no,
                 finding.evidence.clone(),
             );
             if !seen.insert(dedupe_key) {

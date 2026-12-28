@@ -387,6 +387,122 @@ fn scans_vuln_github_actions_fixture_and_ci_subcommand() {
 }
 
 #[test]
+fn scan_require_db_reports_gaps_and_exits_two() {
+    let bin = env!("CARGO_BIN_EXE_wolfgate");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("wolfgate_require_db_{nanos}"));
+    let project = base.join("project");
+    let cache = base.join("cache");
+    std::fs::create_dir_all(project.join("sub")).expect("create subdir");
+    std::fs::create_dir_all(&cache).expect("create cache dir");
+    let cache_str = cache.to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        project.join(".wolfgate.toml"),
+        format!("osv_cache_dir = \"{cache_str}\"\n"),
+    )
+    .expect("write config");
+
+    let pkg_lock =
+        r#"{"packages":{"":{"name":"app"},"node_modules/lodash":{"version":"4.17.19"}}}"#;
+    std::fs::write(project.join("sub").join("package-lock.json"), pkg_lock)
+        .expect("write subdir lockfile");
+
+    let run_scan = |extra: &[&str]| {
+        Command::new(bin)
+            .arg("scan")
+            .arg(&project)
+            .args(["--format", "json"])
+            .args(extra)
+            .output()
+            .expect("run wolfgate scan")
+    };
+
+    // Missing ecosystem cache: warns on stderr, exits 0 without --require-db and 2 with it.
+    let warn_only = run_scan(&[]);
+    assert_eq!(warn_only.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&warn_only.stderr);
+    assert!(stderr.contains("npm"), "expected npm gap warning: {stderr}");
+
+    let required = run_scan(&["--require-db"]);
+    assert_eq!(required.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&required.stderr).contains("npm"));
+
+    // Valid npm cache covers the ecosystem and clears the gap.
+    std::fs::write(
+        cache.join("npm.json"),
+        r#"[{"id":"GHSA-test","affected":[{"package":{"ecosystem":"npm","name":"other"},"versions":["1.0.0"]}]}]"#,
+    )
+    .expect("write npm cache");
+    let covered = run_scan(&["--require-db"]);
+    assert_eq!(covered.status.code(), Some(0));
+    assert!(!String::from_utf8_lossy(&covered.stderr).contains("no OSV advisory coverage"));
+
+    // Custom-only advisory coverage is also not a gap.
+    std::fs::remove_file(cache.join("npm.json")).expect("remove npm cache");
+    std::fs::write(
+        cache.join("custom-feed.json"),
+        r#"[{"id":"CUSTOM-1","affected":[{"package":{"ecosystem":"npm","name":"other"},"versions":["1.0.0"]}]}]"#,
+    )
+    .expect("write custom feed");
+    let custom_only = run_scan(&["--require-db"]);
+    assert_eq!(custom_only.status.code(), Some(0));
+
+    // Remove custom coverage and check --staged, --diff, and ci behavior.
+    std::fs::remove_file(cache.join("custom-feed.json")).expect("remove custom feed");
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&project)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "WolfGate Test"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+
+    std::fs::write(project.join("requirements.txt"), "urllib3==2.0.6\n").expect("write reqs");
+    run_git(&["add", "requirements.txt"]);
+    let staged = run_scan(&["--staged", "--require-db"]);
+    assert_eq!(staged.status.code(), Some(2));
+    let staged_stderr = String::from_utf8_lossy(&staged.stderr);
+    assert!(
+        staged_stderr.contains("PyPI"),
+        "expected PyPI gap: {staged_stderr}"
+    );
+
+    // Unstaged lockfile is ignored by --diff HEAD~0 (no committed diff yet -> staged via new commit).
+    run_git(&["commit", "-m", "add reqs"]);
+    let diff_clean = run_scan(&["--diff", "HEAD", "--require-db"]);
+    assert_eq!(diff_clean.status.code(), Some(0));
+    std::fs::write(project.join("requirements.txt"), "urllib3==2.0.5\n").expect("modify reqs");
+    run_git(&["add", "requirements.txt"]);
+    run_git(&["commit", "-m", "bump reqs"]);
+    let diff_gap = run_scan(&["--diff", "HEAD~1", "--require-db"]);
+    assert_eq!(diff_gap.status.code(), Some(2));
+
+    // ci runs no dependency scanner and stays exit 0.
+    let ci_out = Command::new(bin)
+        .arg("ci")
+        .arg(&project)
+        .output()
+        .expect("run wolfgate ci");
+    assert_eq!(ci_out.status.code(), Some(0));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn git_diff_and_staged_scan_modes() {
     let bin = env!("CARGO_BIN_EXE_wolfgate");
     let nanos = std::time::SystemTime::now()

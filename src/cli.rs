@@ -25,6 +25,7 @@ use crate::scanners::{
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Exit code when no findings meet or exceed `--fail-on`.
 pub const EXIT_CLEAN: u8 = 0;
@@ -425,7 +426,7 @@ fn emit_report(
 fn build_scanners(
     cache_dir: &Path,
     rules_dir: Option<&Path>,
-    coverage: std::sync::Arc<DependencyCoverage>,
+    coverage: Arc<DependencyCoverage>,
 ) -> Vec<Box<dyn Scanner>> {
     let mut scanners: Vec<Box<dyn Scanner>> = vec![
         Box::new(SecretScanner::new()),
@@ -539,7 +540,7 @@ fn run_scan(args: ScanArgs) -> u8 {
             return EXIT_ERROR;
         }
     }
-    let coverage = std::sync::Arc::new(DependencyCoverage::default());
+    let coverage = Arc::new(DependencyCoverage::default());
     let scanners = build_scanners(&cache_dir, rules_dir, coverage.clone());
     let mut findings = match scan_input {
         ScanInput::Full => run_scanners_with_excludes(&args.path, &scanners, &excludes),
@@ -567,10 +568,7 @@ fn run_scan(args: ScanArgs) -> u8 {
         args.fail_on.into(),
     );
 
-    if exit_code == EXIT_ERROR {
-        return exit_code;
-    }
-    if args.require_db && !gaps.is_empty() {
+    if exit_code == EXIT_ERROR || (args.require_db && !gaps.is_empty()) {
         return EXIT_ERROR;
     }
 
@@ -689,7 +687,7 @@ fn run_baseline_save(path: &Path, output: &Path, exclude: &[String]) -> u8 {
     let scanners = build_scanners(
         &cache_dir,
         config.rules_dir.as_deref(),
-        std::sync::Arc::new(DependencyCoverage::default()),
+        Arc::new(DependencyCoverage::default()),
     );
     let findings = run_scanners_with_excludes(path, &scanners, &excludes);
     let findings = filter_findings(findings, &config.ignore_rules, &[]);

@@ -13,7 +13,7 @@ use crate::scanners::cicd::CicdScanner;
 use crate::scanners::code::CodeScanner;
 use crate::scanners::custom::CustomRuleScanner;
 use crate::scanners::db::DbScanner;
-use crate::scanners::deps::DepScanner;
+use crate::scanners::deps::{DepScanner, DependencyCoverage};
 use crate::scanners::docker::DockerScanner;
 use crate::scanners::iac::IacScanner;
 use crate::scanners::manifest::ManifestScanner;
@@ -215,6 +215,10 @@ pub struct ScanArgs {
     /// Local LLM model name to request for `--llm-summary`.
     #[arg(long, default_value = llm::DEFAULT_LLM_MODEL)]
     pub llm_model: String,
+
+    /// Exit with code 2 when any detected dependency ecosystem lacks advisory coverage.
+    #[arg(long)]
+    pub require_db: bool,
 }
 
 #[derive(Debug, Args)]
@@ -418,7 +422,11 @@ fn emit_report(
     exit_code_for_report(report, fail_on)
 }
 
-fn build_scanners(cache_dir: &Path, rules_dir: Option<&Path>) -> Vec<Box<dyn Scanner>> {
+fn build_scanners(
+    cache_dir: &Path,
+    rules_dir: Option<&Path>,
+    coverage: std::sync::Arc<DependencyCoverage>,
+) -> Vec<Box<dyn Scanner>> {
     let mut scanners: Vec<Box<dyn Scanner>> = vec![
         Box::new(SecretScanner::new()),
         Box::new(DockerScanner::new()),
@@ -428,7 +436,7 @@ fn build_scanners(cache_dir: &Path, rules_dir: Option<&Path>) -> Vec<Box<dyn Sca
         Box::new(CodeScanner::new()),
         Box::new(CicdScanner::new()),
         Box::new(ManifestScanner::new()),
-        Box::new(DepScanner::from_cache_dir(cache_dir)),
+        Box::new(DepScanner::from_cache_dir(cache_dir).with_coverage_handle(coverage)),
     ];
     if let Some(dir) = rules_dir {
         let custom = CustomRuleScanner::from_dir(dir);
@@ -531,12 +539,19 @@ fn run_scan(args: ScanArgs) -> u8 {
             return EXIT_ERROR;
         }
     }
-    let scanners = build_scanners(&cache_dir, rules_dir);
+    let coverage = std::sync::Arc::new(DependencyCoverage::default());
+    let scanners = build_scanners(&cache_dir, rules_dir, coverage.clone());
     let mut findings = match scan_input {
         ScanInput::Full => run_scanners_with_excludes(&args.path, &scanners, &excludes),
         ScanInput::DiffFiles(files) => run_scanners_on_files(&args.path, &files, &scanners),
         ScanInput::StagedBlobs(blobs) => run_scanners_on_memory_files(&blobs, &scanners),
     };
+    let gaps = coverage.gaps();
+    for eco in &gaps {
+        eprintln!(
+            "wolfgate warning: no OSV advisory coverage for ecosystem `{eco}`; run `wolfgate db update --ecosystem {eco}`"
+        );
+    }
     let mut ignore_rules = config.ignore_rules;
     ignore_rules.extend(args.skip_rule);
     findings = filter_findings(findings, &ignore_rules, &args.category);
@@ -554,6 +569,9 @@ fn run_scan(args: ScanArgs) -> u8 {
 
     if exit_code == EXIT_ERROR {
         return exit_code;
+    }
+    if args.require_db && !gaps.is_empty() {
+        return EXIT_ERROR;
     }
 
     if args.llm_summary {
@@ -668,7 +686,11 @@ fn run_baseline_save(path: &Path, output: &Path, exclude: &[String]) -> u8 {
     let cache_dir = resolve_osv_cache_dir(&config);
     let mut excludes = config.exclude.clone();
     excludes.extend_from_slice(exclude);
-    let scanners = build_scanners(&cache_dir, config.rules_dir.as_deref());
+    let scanners = build_scanners(
+        &cache_dir,
+        config.rules_dir.as_deref(),
+        std::sync::Arc::new(DependencyCoverage::default()),
+    );
     let findings = run_scanners_with_excludes(path, &scanners, &excludes);
     let findings = filter_findings(findings, &config.ignore_rules, &[]);
     let baseline = Baseline::from_findings(&findings);

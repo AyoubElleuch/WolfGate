@@ -5,10 +5,10 @@ use crate::model::{compute_fingerprint, Finding, Location, Severity};
 use crate::scanners::Scanner;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Subset of an OSV vulnerability advisory record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,12 +82,52 @@ struct LazyOsvCache {
     custom_advisories: Vec<OsvAdvisory>,
 }
 
+/// Dependency advisory coverage state for a detected lockfile ecosystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EcosystemCoverage {
+    /// Non-empty valid ecosystem cache file is loaded.
+    Covered,
+    /// Covered only by a custom or static advisory entry for this ecosystem.
+    CustomOnly,
+    /// Neither an ecosystem cache file nor a custom advisory covers this ecosystem.
+    Gap,
+}
+
+/// Thread-safe record of dependency ecosystem coverage observed during a scan.
+#[derive(Debug, Default)]
+pub struct DependencyCoverage {
+    states: Mutex<BTreeMap<String, EcosystemCoverage>>,
+}
+
+impl DependencyCoverage {
+    fn record(&self, ecosystem: &str, state: EcosystemCoverage) {
+        if let Ok(mut states) = self.states.lock() {
+            states.entry(ecosystem.to_string()).or_insert(state);
+        }
+    }
+
+    /// Returns ecosystem names with a coverage gap, sorted alphabetically.
+    pub fn gaps(&self) -> Vec<String> {
+        self.states
+            .lock()
+            .map(|states| {
+                states
+                    .iter()
+                    .filter(|(_, state)| **state == EcosystemCoverage::Gap)
+                    .map(|(eco, _)| eco.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
 /// Scans dependency lockfiles offline against a loaded or lazily-loaded OSV advisory cache.
 #[derive(Debug, Default)]
 pub struct DepScanner {
     static_advisories: Vec<OsvAdvisory>,
     cache_dir: Option<PathBuf>,
     lazy: Mutex<LazyOsvCache>,
+    coverage: Arc<DependencyCoverage>,
 }
 
 impl DepScanner {
@@ -97,6 +137,7 @@ impl DepScanner {
             static_advisories: advisories,
             cache_dir: None,
             lazy: Mutex::new(LazyOsvCache::default()),
+            coverage: Arc::new(DependencyCoverage::default()),
         }
     }
 
@@ -108,61 +149,85 @@ impl DepScanner {
             static_advisories: Vec::new(),
             cache_dir: dir,
             lazy: Mutex::new(LazyOsvCache::default()),
+            coverage: Arc::new(DependencyCoverage::default()),
         }
+    }
+
+    /// Shares an external coverage handle so callers can inspect gaps after parallel scans.
+    pub fn with_coverage_handle(mut self, coverage: Arc<DependencyCoverage>) -> Self {
+        self.coverage = coverage;
+        self
     }
 
     fn advisories_for_ecosystem(&self, ecosystem: &str) -> Vec<OsvAdvisory> {
         let mut combined = self.static_advisories.clone();
-        let Some(cache_dir) = self.cache_dir.as_deref() else {
-            return combined;
-        };
+        let mut ecosystem_cached = false;
 
-        let Ok(mut cache) = self.lazy.lock() else {
-            return combined;
-        };
-
-        let eco_key = ecosystem.to_ascii_lowercase();
-        if !cache.by_ecosystem.contains_key(&eco_key) {
-            let mut loaded = Vec::new();
-            if let Some(file_name) = ecosystem_cache_file(ecosystem) {
-                let path = cache_dir.join(file_name);
-                if path.is_file() {
-                    load_osv_json_file(&path, &mut loaded);
+        if let Some(cache_dir) = self.cache_dir.as_deref() {
+            if let Ok(mut cache) = self.lazy.lock() {
+                let eco_key = ecosystem.to_ascii_lowercase();
+                if !cache.by_ecosystem.contains_key(&eco_key) {
+                    let mut loaded = Vec::new();
+                    if let Some(file_name) = ecosystem_cache_file(ecosystem) {
+                        let path = cache_dir.join(file_name);
+                        if path.is_file() {
+                            load_osv_json_file(&path, &mut loaded);
+                        }
+                    }
+                    cache.by_ecosystem.insert(eco_key.clone(), loaded);
                 }
-            }
-            cache.by_ecosystem.insert(eco_key.clone(), loaded);
-        }
 
-        if !cache.custom_loaded {
-            cache.custom_loaded = true;
-            if let Ok(entries) = fs::read_dir(cache_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if !path.is_file() {
-                        continue;
+                if !cache.custom_loaded {
+                    cache.custom_loaded = true;
+                    if let Ok(entries) = fs::read_dir(cache_dir) {
+                        for entry in entries.flatten() {
+                            let path = entry.path();
+                            if !path.is_file() {
+                                continue;
+                            }
+                            let is_json = path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+                            if !is_json {
+                                continue;
+                            }
+                            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                                continue;
+                            };
+                            if name.eq_ignore_ascii_case("meta.json")
+                                || is_known_ecosystem_file(name)
+                            {
+                                continue;
+                            }
+                            load_osv_json_file(&path, &mut cache.custom_advisories);
+                        }
                     }
-                    let is_json = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-                    if !is_json {
-                        continue;
-                    }
-                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                        continue;
-                    };
-                    if name.eq_ignore_ascii_case("meta.json") || is_known_ecosystem_file(name) {
-                        continue;
-                    }
-                    load_osv_json_file(&path, &mut cache.custom_advisories);
                 }
+
+                ecosystem_cached = cache
+                    .by_ecosystem
+                    .get(&eco_key)
+                    .is_some_and(|advs| !advs.is_empty());
+                if let Some(eco_advs) = cache.by_ecosystem.get(&eco_key) {
+                    combined.extend(eco_advs.iter().cloned());
+                }
+                combined.extend(cache.custom_advisories.iter().cloned());
             }
         }
 
-        if let Some(eco_advs) = cache.by_ecosystem.get(&eco_key) {
-            combined.extend(eco_advs.iter().cloned());
-        }
-        combined.extend(cache.custom_advisories.iter().cloned());
+        let state = if ecosystem_cached {
+            EcosystemCoverage::Covered
+        } else if combined.iter().any(|adv| {
+            adv.affected
+                .iter()
+                .any(|a| a.package.ecosystem.eq_ignore_ascii_case(ecosystem))
+        }) {
+            EcosystemCoverage::CustomOnly
+        } else {
+            EcosystemCoverage::Gap
+        };
+        self.coverage.record(ecosystem, state);
         combined
     }
 
@@ -231,9 +296,6 @@ impl Scanner for DepScanner {
     }
 
     fn scan_file(&self, path: &Path, content: &str) -> Vec<Finding> {
-        if self.static_advisories.is_empty() && self.cache_dir.is_none() {
-            return Vec::new();
-        }
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             return Vec::new();
         };
@@ -253,11 +315,8 @@ impl Scanner for DepScanner {
             _ => return Vec::new(),
         };
 
-        if deps.is_empty() {
-            return Vec::new();
-        }
         let advisories = self.advisories_for_ecosystem(ecosystem);
-        if advisories.is_empty() {
+        if deps.is_empty() || advisories.is_empty() {
             return Vec::new();
         }
 
@@ -1122,6 +1181,72 @@ empty=
         let _ = fs::remove_dir_all(&tmp);
         assert_eq!(lazy_findings.len(), 1);
         assert_eq!(lazy_findings[0].id, "GHSA-lazy-mvn");
+    }
+
+    #[test]
+    fn records_coverage_for_missing_empty_valid_and_custom_only_caches() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wolfgate_cov_unit_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        let missing = tmp.join("missing");
+        let cargo_lock = "[[package]]\nname = \"demo-crate\"\nversion = \"1.1.9\"\n";
+
+        let missing_scanner = DepScanner::from_cache_dir(&missing);
+        assert!(missing_scanner
+            .scan_file(Path::new("Cargo.lock"), cargo_lock)
+            .is_empty());
+        assert_eq!(
+            missing_scanner.coverage.gaps(),
+            vec!["crates.io".to_string()]
+        );
+
+        fs::create_dir_all(&tmp).expect("create cache dir");
+        fs::write(tmp.join("crates-io.json"), "[]").expect("write empty cache");
+        let empty_scanner = DepScanner::from_cache_dir(&tmp);
+        empty_scanner.scan_file(Path::new("Cargo.lock"), cargo_lock);
+        assert_eq!(empty_scanner.coverage.gaps(), vec!["crates.io".to_string()]);
+
+        fs::write(
+            tmp.join("crates-io.json"),
+            serde_json::to_string(&[sample_advisory(
+                "RUSTSEC-2024-0001",
+                "crates.io",
+                "demo-crate",
+                "1.2.0",
+            )])
+            .expect("serialize advisory"),
+        )
+        .expect("write valid cache");
+        let valid_scanner = DepScanner::from_cache_dir(&tmp);
+        assert_eq!(
+            valid_scanner
+                .scan_file(Path::new("Cargo.lock"), cargo_lock)
+                .len(),
+            1
+        );
+        assert!(valid_scanner.coverage.gaps().is_empty());
+
+        let custom_dir = tmp.join("custom");
+        fs::create_dir_all(&custom_dir).expect("create custom dir");
+        fs::write(
+            custom_dir.join("feed.json"),
+            serde_json::to_string(&[sample_advisory("CUSTOM-1", "PyPI", "urllib3", "2.0.7")])
+                .expect("serialize custom advisory"),
+        )
+        .expect("write custom feed");
+        let custom_scanner = DepScanner::from_cache_dir(&custom_dir);
+        custom_scanner.scan_file(Path::new("requirements.txt"), "urllib3==2.0.6\n");
+        custom_scanner.scan_file(Path::new("Cargo.lock"), cargo_lock);
+        assert_eq!(
+            custom_scanner.coverage.gaps(),
+            vec!["crates.io".to_string()]
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

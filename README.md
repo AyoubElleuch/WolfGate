@@ -137,6 +137,7 @@ wolfgate baseline save . --exclude "tests/fixtures/**"
 wolfgate scan . --baseline .wolfgate-baseline.json --fail-on high
 wolfgate scan . --category db --skip-rule DB-001
 wolfgate scan . --rules-dir ./custom-rules
+wolfgate scan . --require-db   # exit 2 if a detected lockfile ecosystem lacks advisory coverage
 
 # Git-aware and history scanning
 wolfgate scan . --staged
@@ -161,7 +162,7 @@ wolfgate rules list
 | :---: | :--- |
 | `0` | Clean — no findings at or above `--fail-on` (default `high`) |
 | `1` | Findings at or above `--fail-on` |
-| `2` | Runtime, config, or invalid argument error |
+| `2` | Runtime, config, or invalid argument error (also `scan --require-db` dependency coverage gaps) |
 
 ---
 

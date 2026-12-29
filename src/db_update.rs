@@ -20,7 +20,9 @@ pub const META_FILE_NAME: &str = "meta.json";
 pub const STALE_AFTER_DAYS: u64 = 7;
 
 const SECONDS_PER_DAY: u64 = 86_400;
-const OSV_ECOSYSTEMS: &[(&str, &str)] = &[
+
+/// Built-in OSV ecosystems and their local cache JSON filenames.
+pub const OSV_ECOSYSTEMS: &[(&str, &str)] = &[
     ("crates.io", "crates-io.json"),
     ("npm", "npm.json"),
     ("PyPI", "pypi.json"),
@@ -324,8 +326,9 @@ pub fn ingest_json_feed(
     })
 }
 
-/// Returns `Some(age_days)` if `cache_dir` exists and is older than `STALE_AFTER_DAYS`.
-pub fn check_cache_staleness(cache_dir: &Path, now_unix: u64) -> Option<u64> {
+/// Returns the cache age in whole days for an existing `cache_dir`, using `meta.json`
+/// when valid and falling back to the directory modification time.
+pub fn cache_age_days(cache_dir: &Path, now_unix: u64) -> Option<u64> {
     if !cache_dir.is_dir() {
         return None;
     }
@@ -351,7 +354,12 @@ pub fn check_cache_staleness(cache_dir: &Path, now_unix: u64) -> Option<u64> {
     })?;
 
     let age_secs = now_unix.saturating_sub(updated_at);
-    let age_days = age_secs / SECONDS_PER_DAY;
+    Some(age_secs / SECONDS_PER_DAY)
+}
+
+/// Returns `Some(age_days)` if `cache_dir` exists and is older than `STALE_AFTER_DAYS`.
+pub fn check_cache_staleness(cache_dir: &Path, now_unix: u64) -> Option<u64> {
+    let age_days = cache_age_days(cache_dir, now_unix)?;
     if age_days > STALE_AFTER_DAYS {
         Some(age_days)
     } else {

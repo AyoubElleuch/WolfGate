@@ -3,6 +3,7 @@
 use crate::baseline::Baseline;
 use crate::config::{starter_config, Config, CONFIG_FILE_NAME};
 use crate::db_update;
+use crate::doctor;
 use crate::history::{self, HistoryOptions, DEFAULT_HISTORY_DEPTH};
 use crate::llm;
 use crate::model::{ScanReport, Severity};
@@ -153,6 +154,8 @@ pub enum Command {
     Probe(ProbeArgs),
     /// Scan Git commit history offline for leaked secrets.
     History(HistoryArgs),
+    /// Check offline environment, config, OSV cache, lockfile coverage, and tool readiness.
+    Doctor(DoctorArgs),
 }
 
 #[derive(Debug, Args)]
@@ -274,6 +277,13 @@ pub struct HistoryArgs {
     /// Directory containing external YAML rules (`.yml`/`.yaml`).
     #[arg(long)]
     pub rules_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Directory or file path to inspect.
+    #[arg(default_value = ".")]
+    pub path: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -475,6 +485,7 @@ pub fn run(cli: Cli) -> u8 {
         }
         Command::Probe(args) => run_probe(args),
         Command::History(args) => run_history(args),
+        Command::Doctor(args) => run_doctor(args),
     }
 }
 
@@ -732,6 +743,19 @@ fn run_probe(args: ProbeArgs) -> u8 {
     )
 }
 
+fn run_doctor(args: DoctorArgs) -> u8 {
+    if !ensure_path_exists(&args.path) {
+        return EXIT_ERROR;
+    }
+    let report = doctor::run_doctor(&args.path);
+    print!("{}", report.render());
+    if report.is_healthy() {
+        EXIT_CLEAN
+    } else {
+        EXIT_FINDINGS
+    }
+}
+
 fn run_init(dir: &Path) -> u8 {
     let dest = dir.join(CONFIG_FILE_NAME);
     if dest.exists() {
@@ -881,6 +905,8 @@ mod tests {
         .is_ok());
         assert!(Cli::try_parse_from(["wolfgate", "baseline", "save", "."]).is_ok());
         assert!(Cli::try_parse_from(["wolfgate", "init"]).is_ok());
+        assert!(Cli::try_parse_from(["wolfgate", "doctor"]).is_ok());
+        assert!(Cli::try_parse_from(["wolfgate", "doctor", "repo"]).is_ok());
         assert!(Cli::try_parse_from(["wolfgate", "rules", "list"]).is_ok());
         assert!(Cli::try_parse_from([
             "wolfgate",

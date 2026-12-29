@@ -877,3 +877,66 @@ fn history_subcommand_exit_codes_and_redaction() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn doctor_subcommand_reports_readiness_and_exit_codes() {
+    let bin = env!("CARGO_BIN_EXE_wolfgate");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("wolfgate_doctor_cli_{nanos}"));
+    let cache = base.join("osv-cache");
+    std::fs::create_dir_all(&cache).expect("create temp dirs");
+
+    let missing_out = Command::new(bin)
+        .args(["doctor", base.join("nope").to_str().expect("utf-8 path")])
+        .output()
+        .expect("run doctor on missing path");
+    assert_eq!(missing_out.status.code(), Some(2));
+
+    std::fs::write(base.join(".wolfgate.toml"), "exclude = [broken").expect("write broken toml");
+    let broken_cfg = Command::new(bin)
+        .args(["doctor", base.to_str().expect("utf-8 path")])
+        .env("WOLFGATE_CACHE_DIR", &cache)
+        .output()
+        .expect("run doctor with broken config");
+    assert_eq!(broken_cfg.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&broken_cfg.stdout).contains("parse error"));
+
+    std::fs::write(
+        base.join(".wolfgate.toml"),
+        "osv_cache_dir = \"osv-cache\"\n",
+    )
+    .expect("write valid config");
+    std::fs::write(
+        base.join("Cargo.lock"),
+        "[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write lockfile");
+    let uncovered = Command::new(bin)
+        .args(["doctor", base.to_str().expect("utf-8 path")])
+        .output()
+        .expect("run doctor with uncovered lockfile");
+    assert_eq!(uncovered.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&uncovered.stdout).contains("crates.io: gap"));
+
+    std::fs::write(
+        cache.join("crates-io.json"),
+        r#"[{"id":"RUSTSEC-2026-0001","affected":[{"package":{"ecosystem":"crates.io","name":"demo"},"versions":["0.1.0"]}]}]"#,
+    )
+    .expect("write crates cache");
+    let ready = Command::new(bin)
+        .args(["doctor", base.to_str().expect("utf-8 path")])
+        .output()
+        .expect("run doctor when ready");
+    let ready_stdout = String::from_utf8_lossy(&ready.stdout);
+    assert_eq!(
+        ready.status.code(),
+        Some(0),
+        "doctor output:\n{ready_stdout}"
+    );
+    assert!(ready_stdout.contains("Status: READY"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}

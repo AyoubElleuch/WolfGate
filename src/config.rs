@@ -2,10 +2,43 @@
 
 use serde::Deserialize;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Default configuration file name at a repository root.
 pub const CONFIG_FILE_NAME: &str = ".wolfgate.toml";
+
+/// Outcome of attempting to load `.wolfgate.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigStatus {
+    /// Config file existed and parsed cleanly.
+    Loaded(Config),
+    /// No `.wolfgate.toml` exists at the resolved location.
+    Missing,
+    /// Config file exists (or is a directory) and could not be read.
+    ReadError(String),
+    /// Config file was read but contained invalid TOML.
+    ParseError(String),
+}
+
+/// Resolved path and status returned by `Config::load_with_status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigLoadResult {
+    pub path: PathBuf,
+    pub status: ConfigStatus,
+}
+
+impl ConfigLoadResult {
+    /// Returns the loaded configuration or defaults if missing or invalid.
+    pub fn config(&self) -> Config {
+        match &self.status {
+            ConfigStatus::Loaded(cfg) => cfg.clone(),
+            ConfigStatus::Missing | ConfigStatus::ReadError(_) | ConfigStatus::ParseError(_) => {
+                Config::default()
+            }
+        }
+    }
+}
 
 /// Project-level WolfGate configuration loaded from `.wolfgate.toml`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
@@ -21,30 +54,35 @@ pub struct Config {
 }
 
 impl Config {
-    /// Loads `.wolfgate.toml` from `root` (or its parent directory if `root` is a file).
-    ///
-    /// Returns default settings when no config file exists. Emits a warning to stderr
-    /// and falls back to defaults if the file cannot be read or parsed.
-    pub fn load(root: &Path) -> Self {
+    /// Loads `.wolfgate.toml` from `root` (or its parent directory if `root` is a file)
+    /// and returns the resolved path together with any read or parse error.
+    pub fn load_with_status(root: &Path) -> ConfigLoadResult {
         let base = if root.is_file() {
-            root.parent().unwrap_or(Path::new("."))
+            root.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
         } else {
             root
         };
         let path = base.join(CONFIG_FILE_NAME);
-        if !path.is_file() {
-            return Self::default();
-        }
 
         let raw = match fs::read_to_string(&path) {
             Ok(content) => content,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return ConfigLoadResult {
+                    path,
+                    status: ConfigStatus::Missing,
+                };
+            }
             Err(err) => {
-                eprintln!("wolfgate warning: failed to read {}: {err}", path.display());
-                return Self::default();
+                return ConfigLoadResult {
+                    path,
+                    status: ConfigStatus::ReadError(err.to_string()),
+                };
             }
         };
 
-        match toml::from_str::<Self>(&raw) {
+        let status = match toml::from_str::<Self>(&raw) {
             Ok(mut cfg) => {
                 if let Some(dir) = cfg.osv_cache_dir.as_mut() {
                     if dir.is_relative() {
@@ -56,12 +94,34 @@ impl Config {
                         *dir = base.join(&*dir);
                     }
                 }
-                cfg
+                ConfigStatus::Loaded(cfg)
             }
-            Err(err) => {
+            Err(err) => ConfigStatus::ParseError(err.message().to_string()),
+        };
+
+        ConfigLoadResult { path, status }
+    }
+
+    /// Loads `.wolfgate.toml` from `root` (or its parent directory if `root` is a file).
+    ///
+    /// Returns default settings when no config file exists. Emits a warning to stderr
+    /// and falls back to defaults if the file cannot be read or parsed.
+    pub fn load(root: &Path) -> Self {
+        let result = Self::load_with_status(root);
+        match result.status {
+            ConfigStatus::Loaded(cfg) => cfg,
+            ConfigStatus::Missing => Self::default(),
+            ConfigStatus::ReadError(err) => {
+                eprintln!(
+                    "wolfgate warning: failed to read {}: {err}",
+                    result.path.display()
+                );
+                Self::default()
+            }
+            ConfigStatus::ParseError(err) => {
                 eprintln!(
                     "wolfgate warning: failed to parse {}: {err}",
-                    path.display()
+                    result.path.display()
                 );
                 Self::default()
             }
@@ -169,8 +229,21 @@ mod tests {
         assert_eq!(filtered.ignore_rules, vec!["SEC-001", "DB-003"]);
 
         fs::write(tmp.join(CONFIG_FILE_NAME), "exclude = [invalid").expect("write broken toml");
+        let parsed_err = Config::load_with_status(&tmp);
+        assert!(matches!(parsed_err.status, ConfigStatus::ParseError(_)));
         let fallback = Config::load(&tmp);
-        let _ = fs::remove_dir_all(&tmp);
         assert!(fallback.exclude.is_empty());
+
+        fs::remove_file(tmp.join(CONFIG_FILE_NAME)).expect("remove broken toml");
+        assert!(matches!(
+            Config::load_with_status(&tmp).status,
+            ConfigStatus::Missing
+        ));
+        fs::create_dir_all(tmp.join(CONFIG_FILE_NAME)).expect("create dir at config path");
+        assert!(matches!(
+            Config::load_with_status(&tmp).status,
+            ConfigStatus::ReadError(_)
+        ));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

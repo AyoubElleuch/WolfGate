@@ -144,9 +144,10 @@ wolfgate scan . --staged
 wolfgate scan . --diff origin/main
 wolfgate history . --depth 200 --all
 
-# CI/CD-only, offline OSV cache, read-only live probe, and optional local-LLM summary
+# CI/CD-only, offline OSV cache, readiness check, read-only live probe, and optional local-LLM summary
 wolfgate ci . --format sarif --output ci.sarif
 wolfgate db update
+wolfgate doctor .
 wolfgate probe https://staging.example.com --authorized --expect-auth
 wolfgate scan . --llm-summary --llm-url http://127.0.0.1:11434 --llm-model llama3.2
 wolfgate rules list
@@ -161,7 +162,7 @@ wolfgate rules list
 | Code | Meaning |
 | :---: | :--- |
 | `0` | Clean — no findings at or above `--fail-on` (default `high`) |
-| `1` | Findings at or above `--fail-on` |
+| `1` | Findings at or above `--fail-on` (or `doctor` readiness issues) |
 | `2` | Runtime, config, or invalid argument error (also `scan --require-db` dependency coverage gaps) |
 
 ---

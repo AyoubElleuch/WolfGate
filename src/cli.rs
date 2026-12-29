@@ -87,9 +87,21 @@ const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
     ),
     ("DB-004", "critical", "String-interpolated SQL query"),
     ("DB-005", "medium", "Disabled DB timeout or pool cap"),
-    ("CODE-001", "critical", "Command injection sink"),
-    ("CODE-002", "high", "Unsafe eval or deserialization"),
-    ("CODE-003", "medium", "Unescaped HTML/XSS sink"),
+    (
+        "CODE-001",
+        "critical",
+        "Command injection sink (input-flow triaged)",
+    ),
+    (
+        "CODE-002",
+        "high",
+        "Unsafe eval or deserialization (input-flow triaged)",
+    ),
+    (
+        "CODE-003",
+        "medium",
+        "Unescaped HTML/XSS sink (input-flow triaged)",
+    ),
     ("CODE-004", "medium", "Broken or deprecated cipher"),
     ("IAC-001", "high", "Risky Docker Compose runtime setting"),
     (

@@ -1,6 +1,7 @@
 //! Multi-language dangerous code sink scanner.
 
 use crate::model::{compute_fingerprint, Finding, Location, Severity};
+use crate::scanners::flow::{extract_balanced_braces, slice_until_delim, FileFlow, FlowKind};
 use crate::scanners::Scanner;
 use regex::Regex;
 use serde::Deserialize;
@@ -105,6 +106,7 @@ impl Scanner for CodeScanner {
             .lines()
             .map(|raw| strip_code_comments(raw, &ext, &mut in_block_comment))
             .collect();
+        let file_flow = FileFlow::from_lines(&code_lines, &ext);
 
         for (idx, code_line) in code_lines.iter().enumerate() {
             if code_line.trim().is_empty() {
@@ -128,6 +130,19 @@ impl Scanner for CodeScanner {
                     if rule.id == "CODE-001" && m.as_str().contains("subprocess.") {
                         matched_subprocess_on_line = true;
                     }
+                    let flow = classify_sink_flow(
+                        &rule.id,
+                        &ext,
+                        &file_flow,
+                        &code_lines,
+                        idx,
+                        m.start(),
+                        m.as_str(),
+                    );
+                    if flow == FlowKind::StaticLiteral {
+                        continue;
+                    }
+                    let description = annotate_description(&rule.description, &flow);
                     let (evidence, match_offset) = sanitize_code_match(&rule.id, m.as_str());
                     let column = m.start() + match_offset + 1;
                     let fingerprint_line = format!(
@@ -144,7 +159,7 @@ impl Scanner for CodeScanner {
                         category: rule.category.clone(),
                         severity: rule.severity,
                         title: rule.title.clone(),
-                        description: rule.description.clone(),
+                        description,
                         remediation: rule.remediation.clone(),
                         evidence,
                         location: Location {
@@ -163,7 +178,20 @@ impl Scanner for CodeScanner {
                         m.end(),
                         &self.py_shell_true_regex,
                     ) {
+                        let flow = classify_sink_flow(
+                            "CODE-001",
+                            &ext,
+                            &file_flow,
+                            &code_lines,
+                            idx,
+                            m.start(),
+                            m.as_str(),
+                        );
+                        if flow == FlowKind::StaticLiteral {
+                            continue;
+                        }
                         if let Some(rule) = self.rules.iter().find(|r| r.id == "CODE-001") {
+                            let description = annotate_description(&rule.description, &flow);
                             let evidence = m.as_str().to_string();
                             let column = m.start() + 1;
                             let snippet = format!("{}:{column}", code_line.trim());
@@ -174,7 +202,7 @@ impl Scanner for CodeScanner {
                                 category: rule.category.clone(),
                                 severity: rule.severity,
                                 title: rule.title.clone(),
-                                description: rule.description.clone(),
+                                description,
                                 remediation: rule.remediation.clone(),
                                 evidence,
                                 location: Location {
@@ -289,16 +317,125 @@ fn should_skip_match(
             false
         }
         "CODE-003" => {
-            let lower_match = matched.to_ascii_lowercase();
-            let is_html_assignment =
-                lower_match.contains(".innerhtml") || lower_match.contains(".outerhtml");
-            if is_html_assignment && is_plain_string_assignment(&code_line[match_start..]) {
-                return true;
-            }
             has_dompurify_sanitize(code_line) || has_dompurify_sanitize(previous_code_line)
         }
         _ => false,
     }
+}
+
+fn annotate_description(base: &str, flow: &FlowKind) -> String {
+    match flow.taint_source() {
+        Some(source) => format!("{base} Tainted input flows from `{source}`."),
+        None => base.to_string(),
+    }
+}
+
+fn classify_sink_flow(
+    rule_id: &str,
+    ext: &str,
+    flow: &FileFlow,
+    code_lines: &[String],
+    line_idx: usize,
+    match_start: usize,
+    matched: &str,
+) -> FlowKind {
+    let line = &code_lines[line_idx];
+    match rule_id {
+        "CODE-001" => {
+            let Some(open_col) = find_sink_open_paren(match_start, matched) else {
+                return FlowKind::Unknown;
+            };
+            let is_builder = matched.contains("Command::new");
+            flow.classify_command_sink(code_lines, line_idx, open_col, true, is_builder)
+        }
+        "CODE-002" => {
+            let Some(open_col) = find_sink_open_paren(match_start, matched) else {
+                return FlowKind::Unknown;
+            };
+            flow.classify_call_args(code_lines, line_idx, open_col)
+        }
+        "CODE-003" => {
+            let lower = matched.to_ascii_lowercase();
+            if lower.contains(".innerhtml") || lower.contains(".outerhtml") {
+                if let Some(eq_rel) = line[match_start..].find('=') {
+                    let rhs = slice_until_delim(&line[match_start + eq_rel + 1..], b";", ext);
+                    return flow.classify_expr(rhs, line_idx, match_start);
+                }
+                return FlowKind::Unknown;
+            }
+            // wolfgate:ignore CODE-003
+            if lower.contains("dangerouslysetinnerhtml") {
+                return classify_dangerously_set_inner_html(
+                    flow,
+                    ext,
+                    &line[match_start + matched.len()..],
+                    line_idx,
+                    match_start,
+                );
+            }
+            // wolfgate:ignore CODE-003
+            if lower.starts_with(".html_safe") {
+                let before = line[..match_start].trim_end();
+                let start = before
+                    .rfind([';', '=', '(', ',', '{'])
+                    .map(|p| p + 1)
+                    .unwrap_or(0);
+                return flow.classify_expr(before[start..].trim(), line_idx, match_start);
+            }
+            if lower.starts_with("echo") {
+                let rhs = slice_until_delim(&line[match_start + 4..], b";", ext);
+                return flow.classify_expr(rhs, line_idx, match_start);
+            }
+            if lower.contains("v-html") {
+                return FlowKind::Unknown;
+            }
+            if let Some(open_col) = find_sink_open_paren(match_start, matched) {
+                return flow.classify_call_args(code_lines, line_idx, open_col);
+            }
+            FlowKind::Unknown
+        }
+        _ => FlowKind::Unknown,
+    }
+}
+
+fn classify_dangerously_set_inner_html(
+    flow: &FileFlow,
+    ext: &str,
+    after_attr: &str,
+    line_idx: usize,
+    col: usize,
+) -> FlowKind {
+    let Some(after_eq) = after_attr.trim_start().strip_prefix('=') else {
+        return FlowKind::Unknown;
+    };
+    let rest = after_eq.trim_start();
+    let Some(outer_inner) = extract_balanced_braces(rest, ext) else {
+        return FlowKind::Unknown;
+    };
+    let trimmed = outer_inner.trim();
+    if let Some(obj_inner) = extract_balanced_braces(trimmed, ext) {
+        if obj_inner.len() + 2 == trimmed.len() {
+            if let Some(pos) = obj_inner.find("__html") {
+                if let Some(colon) = obj_inner[pos + "__html".len()..].find(':') {
+                    let rhs = slice_until_delim(
+                        &obj_inner[pos + "__html".len() + colon + 1..],
+                        b",",
+                        ext,
+                    );
+                    return flow.classify_expr(rhs, line_idx, col);
+                }
+            }
+            return FlowKind::Unknown;
+        }
+    }
+    flow.classify_expr(trimmed, line_idx, col)
+}
+
+fn find_sink_open_paren(match_start: usize, matched: &str) -> Option<usize> {
+    if matched.contains("Command::new") || matched.contains("subprocess.") {
+        return matched.find('(').map(|p| match_start + p);
+    }
+    matched.rfind('(').map(|p| match_start + p)
 }
 
 /// Looks ahead up to 6 lines from a Python `subprocess.*(` call to see if `shell=True`
@@ -364,30 +501,6 @@ fn has_dompurify_sanitize(line: &str) -> bool {
         .collect::<String>()
         .to_ascii_lowercase();
     compact.contains("dompurify.sanitize(")
-}
-
-fn is_plain_string_assignment(code: &str) -> bool {
-    let Some(eq) = code.find('=') else {
-        return false;
-    };
-    let value = code[eq + 1..].trim().trim_end_matches(';').trim();
-    let Some(quote) = value.chars().next() else {
-        return false;
-    };
-    if !matches!(quote, '\'' | '"' | '`') {
-        return false;
-    }
-    if value.len() < 2 || !value.ends_with(quote) {
-        return false;
-    }
-    let inner = &value[quote.len_utf8()..value.len() - quote.len_utf8()];
-    if inner.contains('\\') {
-        return false;
-    }
-    if quote == '`' && inner.contains("${") {
-        return false;
-    }
-    !inner.contains(quote)
 }
 
 fn strip_code_comments(line: &str, ext: &str, in_block_comment: &mut bool) -> String {
@@ -531,7 +644,7 @@ mod tests {
         let fake_token = format!("{}{}", "ghp_", "1234567890abcdef1234567890abcdef1234");
         let sink = "subprocess.run(";
         let subprocess_fixture = format!(
-            "{sink}\"curl -H 'Authorization: Bearer {fake_token}'\", shell=True)\n{sink}build_cmd(), shell=True)\n"
+            "{sink}f\"curl -H 'Authorization: Bearer {fake_token}' {{target}}\", shell=True)\n{sink}build_cmd(), shell=True)\n"
         );
         let subprocess_findings = scanner.scan_file(Path::new("app/run.py"), &subprocess_fixture);
         let code1: Vec<_> = subprocess_findings
@@ -655,7 +768,7 @@ mod tests {
         );
 
         let py_multiline_vuln =
-            "if ok(): subprocess.Popen(\n    \"echo :)\",\n    shell=True,\n)\n"; // wolfgate:ignore CODE-001
+            "if ok(): subprocess.Popen(\n    f\"echo :) {arg}\",\n    shell=True,\n)\n"; // wolfgate:ignore CODE-001
         assert_eq!(
             scanner
                 .scan_file(Path::new("app/run.py"), py_multiline_vuln)
@@ -681,5 +794,70 @@ mod tests {
         assert!(scanner
             .scan_file(Path::new("app/safe.py"), py_multiline_safe)
             .is_empty());
+    }
+
+    #[test]
+    fn triages_code_001_to_003_by_input_flow() {
+        let scanner = CodeScanner::new();
+
+        // Static literals are suppressed for CODE-001..003 (direct and via variable).
+        let static_js = concat!(
+            "const fixed = 'ls -la';\n",
+            "child_process.exec(fixed);\n", // wolfgate:ignore CODE-001
+            "eval('1 + 1');\n",             // wolfgate:ignore CODE-002
+            "const msg = '<b>ok</b>';\n",
+            "el.innerHTML = msg;\n", // wolfgate:ignore CODE-003
+        );
+        assert!(scanner
+            .scan_file(Path::new("app/static.js"), static_js)
+            .is_empty());
+
+        let static_py = "subprocess.run(\"curl https://example.com\", shell=True)\n"; // wolfgate:ignore CODE-001
+        assert!(scanner
+            .scan_file(Path::new("app/static.py"), static_py)
+            .is_empty());
+
+        let static_rs = "Command::new(\"sh\").arg(\"-c\").arg(\"echo ok\");\n"; // wolfgate:ignore CODE-001
+        assert!(scanner
+            .scan_file(Path::new("src/static.rs"), static_rs)
+            .is_empty());
+
+        // Tainted inputs annotate description while keeping evidence/column/severity unchanged.
+        let tainted_js = concat!(
+            "const raw = req.query.cmd;\n",
+            "const cmd = raw;\n",
+            "child_process.exec(cmd);\n", // wolfgate:ignore CODE-001
+            "eval(req.body.expr);\n",     // wolfgate:ignore CODE-002
+            "el.innerHTML = req.params.bio;\n", // wolfgate:ignore CODE-003
+        );
+        let findings = scanner.scan_file(Path::new("app/tainted.js"), tainted_js);
+        assert_eq!(findings.len(), 3);
+        assert_eq!(findings[0].id, "CODE-001");
+        assert_eq!(findings[0].severity, Severity::Critical);
+        assert_eq!(findings[0].evidence, "child_process.exec("); // wolfgate:ignore CODE-001
+        assert_eq!(findings[0].location.column, Some(1));
+        assert!(findings[0].description.contains("req.query.cmd"));
+
+        assert_eq!(findings[1].id, "CODE-002");
+        assert_eq!(findings[1].severity, Severity::High);
+        assert!(findings[1].description.contains("req.body.expr"));
+
+        assert_eq!(findings[2].id, "CODE-003");
+        assert_eq!(findings[2].severity, Severity::Medium);
+        assert!(findings[2].description.contains("req.params.bio"));
+
+        // StaticEnv behaves like Unknown (still fires without taint annotation).
+        let env_js = "const envCmd = process.env.BUILD_CMD;\nchild_process.exec(envCmd);\n"; // wolfgate:ignore CODE-001
+        let env_findings = scanner.scan_file(Path::new("app/env.js"), env_js);
+        assert_eq!(env_findings.len(), 1);
+        assert_eq!(env_findings[0].id, "CODE-001");
+        assert!(!env_findings[0].description.contains("Tainted input"));
+
+        // Scoped dangerouslySetInnerHTML does not bleed across sibling JSX tags on one line.
+        // wolfgate:ignore CODE-003
+        let jsx = "<div dangerouslySetInnerHTML={userHtml} /><div dangerouslySetInnerHTML={{ __html: '<b>ok</b>' }} />\n";
+        let jsx_findings = scanner.scan_file(Path::new("app/View.tsx"), jsx);
+        assert_eq!(jsx_findings.len(), 1);
+        assert_eq!(jsx_findings[0].id, "CODE-003");
     }
 }

@@ -99,7 +99,7 @@ Run a local security audit of this repository using WolfGate and verify every fi
 | **CI/CD Pipelines** | `GHA-001`..`006`, `GLCI-001`..`004` | `pull_request_target` attack-path graph (`petgraph`), untrusted `${{ github.event.* }}` shell taint, unpinned actions, broad `permissions:`, `curl \| bash`, inline secret echoes, and GitLab CI checks |
 | **API & Auth** | `API-001`..`003`, `AUTH-001`..`004` | Plain `http://` endpoints, disabled TLS checks, wildcard CORS, weak JWTs, insecure cookie flags, tokens in URLs/logs, and unguarded Express, FastAPI, Flask, Next.js App Router, Rails, Go (`gin`/`echo`/`chi`), and Laravel routes |
 | **Database & SQL** | `DB-001`..`005` | Missing DB TLS (`sslmode=require`), publicly bound DB ports, admin roles, missing RLS / `GRANT ALL`, string-interpolated SQL, and disabled timeouts/pool caps |
-| **Code Sinks** | `CODE-001`..`004` | Command injection, unsafe `eval`/deserialization (`yaml.load`, `pickle`, `unserialize`), XSS sinks (`innerHTML`, `dangerouslySetInnerHTML`), and broken ciphers (ECB, RC4, DES) across JS/TS, Python, Go, Rust, Java, PHP, Ruby, and C# |
+| **Code Sinks** | `CODE-001`..`004` | Command injection, unsafe `eval`/deserialization (`yaml.load`, `pickle`, `unserialize`), XSS sinks (`innerHTML`, `dangerouslySetInnerHTML`) with same-file input-flow triage (`CODE-001`..`003` skip static literals and annotate tainted user inputs), and broken ciphers (ECB, RC4, DES) across JS/TS, Python, Go, Rust, Java, PHP, Ruby, and C# |
 | **Docker & IaC** | `DOC-001`..`004`, `IAC-001`..`004` | Root `USER`, `:latest` base images, `ADD` URLs, committed `.env` files, Compose `privileged`/`docker.sock`, Kubernetes `runAsUser: 0`/wildcard RBAC, Terraform public S3, unencrypted storage, and `0.0.0.0/0` SSH/RDP/DB ingress |
 | **Dependencies & Supply Chain** | `OSV-*`, `PKG-001`..`002` | Offline OSV CVE checks across 12 lockfiles (`Cargo.lock`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `requirements.txt`, `poetry.lock`, `uv.lock`, `go.sum`, `Gemfile.lock`, `composer.lock`, `gradle.lockfile`, `packages.lock.json`) plus malicious install scripts and `pip` extra-index risks |
 
@@ -144,9 +144,10 @@ wolfgate scan . --staged
 wolfgate scan . --diff origin/main
 wolfgate history . --depth 200 --all
 
-# CI/CD-only, offline OSV cache, read-only live probe, and optional local-LLM summary
+# CI/CD-only, offline OSV cache, readiness check, read-only live probe, and optional local-LLM summary
 wolfgate ci . --format sarif --output ci.sarif
 wolfgate db update
+wolfgate doctor .
 wolfgate probe https://staging.example.com --authorized --expect-auth
 wolfgate scan . --llm-summary --llm-url http://127.0.0.1:11434 --llm-model llama3.2
 wolfgate rules list
@@ -161,7 +162,7 @@ wolfgate rules list
 | Code | Meaning |
 | :---: | :--- |
 | `0` | Clean — no findings at or above `--fail-on` (default `high`) |
-| `1` | Findings at or above `--fail-on` |
+| `1` | Findings at or above `--fail-on` (or `doctor` readiness issues) |
 | `2` | Runtime, config, or invalid argument error (also `scan --require-db` dependency coverage gaps) |
 
 ---

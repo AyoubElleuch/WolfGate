@@ -160,73 +160,55 @@ impl DepScanner {
         self
     }
 
+    /// Evaluates advisory coverage for `ecosystem` against this scanner's cache and static list.
+    pub fn ecosystem_coverage(&self, ecosystem: &str) -> EcosystemCoverage {
+        self.load_ecosystem(ecosystem, false).0
+    }
+
     fn advisories_for_ecosystem(&self, ecosystem: &str) -> Vec<OsvAdvisory> {
-        let mut combined = self.static_advisories.clone();
+        self.load_ecosystem(ecosystem, true).1
+    }
+
+    fn load_ecosystem(
+        &self,
+        ecosystem: &str,
+        collect: bool,
+    ) -> (EcosystemCoverage, Vec<OsvAdvisory>) {
+        let mut combined = if collect {
+            self.static_advisories.clone()
+        } else {
+            Vec::new()
+        };
         let mut ecosystem_cached = false;
+        let mut custom_covers = has_ecosystem_advisory(&self.static_advisories, ecosystem);
 
         if let Some(cache_dir) = self.cache_dir.as_deref() {
             let mut cache = self.lazy.lock().unwrap_or_else(|e| e.into_inner());
             let eco_key = ecosystem.to_ascii_lowercase();
-            if !cache.by_ecosystem.contains_key(&eco_key) {
-                let mut loaded = Vec::new();
-                if let Some(file_name) = ecosystem_cache_file(ecosystem) {
-                    let path = cache_dir.join(file_name);
-                    if path.is_file() {
-                        load_osv_json_file(&path, &mut loaded);
-                    }
-                }
-                cache.by_ecosystem.insert(eco_key.clone(), loaded);
-            }
-
-            if !cache.custom_loaded {
-                cache.custom_loaded = true;
-                if let Ok(entries) = fs::read_dir(cache_dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if !path.is_file() {
-                            continue;
-                        }
-                        let is_json = path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-                        if !is_json {
-                            continue;
-                        }
-                        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                            continue;
-                        };
-                        if name.eq_ignore_ascii_case("meta.json") || is_known_ecosystem_file(name) {
-                            continue;
-                        }
-                        load_osv_json_file(&path, &mut cache.custom_advisories);
-                    }
-                }
-            }
-
-            ecosystem_cached = cache
-                .by_ecosystem
-                .get(&eco_key)
-                .is_some_and(|advs| !advs.is_empty());
+            ensure_cache_loaded(&mut cache, cache_dir, ecosystem, &eco_key);
             if let Some(eco_advs) = cache.by_ecosystem.get(&eco_key) {
-                combined.extend(eco_advs.iter().cloned());
+                ecosystem_cached = !eco_advs.is_empty();
+                if collect {
+                    combined.extend(eco_advs.iter().cloned());
+                }
             }
-            combined.extend(cache.custom_advisories.iter().cloned());
+            if !custom_covers {
+                custom_covers = has_ecosystem_advisory(&cache.custom_advisories, ecosystem);
+            }
+            if collect {
+                combined.extend(cache.custom_advisories.iter().cloned());
+            }
         }
 
         let state = if ecosystem_cached {
             EcosystemCoverage::Covered
-        } else if combined.iter().any(|adv| {
-            adv.affected
-                .iter()
-                .any(|a| a.package.ecosystem.eq_ignore_ascii_case(ecosystem))
-        }) {
+        } else if custom_covers {
             EcosystemCoverage::CustomOnly
         } else {
             EcosystemCoverage::Gap
         };
         self.coverage.record(ecosystem, state);
-        combined
+        (state, combined)
     }
 
     fn match_dependency(
@@ -324,6 +306,69 @@ impl Scanner for DepScanner {
             findings.extend(Self::match_dependency(&advisories, &file_str, dep));
         }
         findings
+    }
+}
+
+/// Returns the OSV ecosystem name when `path` is a supported dependency lockfile.
+pub fn lockfile_ecosystem(path: &Path) -> Option<&'static str> {
+    let file_name = path.file_name()?.to_str()?;
+    match file_name {
+        "Cargo.lock" => Some("crates.io"),
+        "poetry.lock" | "uv.lock" | "requirements.txt" => Some("PyPI"),
+        "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" => Some("npm"),
+        "go.sum" => Some("Go"),
+        "Gemfile.lock" => Some("RubyGems"),
+        "composer.lock" => Some("Packagist"),
+        "gradle.lockfile" => Some("Maven"),
+        "packages.lock.json" => Some("NuGet"),
+        _ => None,
+    }
+}
+
+fn has_ecosystem_advisory(advisories: &[OsvAdvisory], ecosystem: &str) -> bool {
+    advisories.iter().any(|adv| {
+        adv.affected
+            .iter()
+            .any(|a| a.package.ecosystem.eq_ignore_ascii_case(ecosystem))
+    })
+}
+
+fn ensure_cache_loaded(cache: &mut LazyOsvCache, cache_dir: &Path, ecosystem: &str, eco_key: &str) {
+    if !cache.by_ecosystem.contains_key(eco_key) {
+        let mut loaded = Vec::new();
+        if let Some(file_name) = ecosystem_cache_file(ecosystem) {
+            let path = cache_dir.join(file_name);
+            if path.is_file() {
+                load_osv_json_file(&path, &mut loaded);
+            }
+        }
+        cache.by_ecosystem.insert(eco_key.to_string(), loaded);
+    }
+
+    if !cache.custom_loaded {
+        cache.custom_loaded = true;
+        if let Ok(entries) = fs::read_dir(cache_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let is_json = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+                if !is_json {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.eq_ignore_ascii_case("meta.json") || is_known_ecosystem_file(name) {
+                    continue;
+                }
+                load_osv_json_file(&path, &mut cache.custom_advisories);
+            }
+        }
     }
 }
 

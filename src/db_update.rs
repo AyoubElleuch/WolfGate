@@ -236,10 +236,13 @@ pub fn ingest_osv_zip(
         let entry = archive
             .by_index(i)
             .map_err(|err| format!("failed to read ZIP entry #{i} from {safe_url}: {err}"))?;
-        if entry.is_dir() || !entry.name().to_ascii_lowercase().ends_with(".json") {
+        let is_json = entry
+            .name_raw()
+            .last_chunk::<5>()
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".json"));
+        if entry.is_dir() || !is_json {
             continue;
         }
-        let entry_name = entry.name().to_string();
         let remaining = MAX_ZIP_TOTAL_BYTES.saturating_sub(total_decompressed);
         let read_limit = MAX_ZIP_ENTRY_BYTES.min(remaining);
 
@@ -247,11 +250,11 @@ pub fn ingest_osv_zip(
         entry
             .take(read_limit + 1)
             .read_to_end(&mut buf)
-            .map_err(|err| format!("failed to read {entry_name} in {safe_url}: {err}"))?;
+            .map_err(|err| format!("failed to read ZIP entry #{i} in {safe_url}: {err}"))?;
 
         if buf.len() as u64 > MAX_ZIP_ENTRY_BYTES {
             return Err(format!(
-                "ZIP entry {entry_name} in {safe_url} exceeded {MAX_ZIP_ENTRY_BYTES} byte limit"
+                "ZIP entry #{i} in {safe_url} exceeded {MAX_ZIP_ENTRY_BYTES} byte limit"
             ));
         }
         total_decompressed = total_decompressed.saturating_add(buf.len() as u64);
@@ -267,7 +270,7 @@ pub fn ingest_osv_zip(
                 invalid_entries += 1;
                 if invalid_entries <= 5 {
                     eprintln!(
-                        "wolfgate warning: skipping invalid OSV entry {entry_name} in {safe_url}: {err}"
+                        "wolfgate warning: skipping invalid OSV entry #{i} in {safe_url}: {err}"
                     );
                 }
             }
@@ -532,7 +535,7 @@ mod tests {
         {
             let mut writer = zip::ZipWriter::new(&mut zip_buf);
             writer
-                .start_file("RUSTSEC-2026-0001.json", SimpleFileOptions::default())
+                .start_file("RUSTSEC-2026-0001.JsOn", SimpleFileOptions::default())
                 .expect("start zip entry");
             writer
                 .write_all(

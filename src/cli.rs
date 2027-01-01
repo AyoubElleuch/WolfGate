@@ -107,6 +107,13 @@ const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
         "Unescaped HTML/XSS sink (input-flow triaged)",
     ),
     ("CODE-004", "medium", "Broken or deprecated cipher"),
+    (
+        "CODE-005",
+        "high",
+        "Server-side request forgery (SSRF) sink (tainted input)",
+    ),
+    ("CODE-006", "high", "Path traversal sink (tainted input)"),
+    ("CODE-007", "medium", "Open redirect sink (tainted input)"),
     ("IAC-001", "high", "Risky Docker Compose runtime setting"),
     (
         "IAC-002",

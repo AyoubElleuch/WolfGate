@@ -29,3 +29,27 @@
   description: Code uses ECB mode, RC4, DES, or the deprecated createCipher API.
   remediation: Use authenticated encryption such as AES-GCM with a random nonce and a modern cipher library.
   pattern: '(?i:\bcreatecipher\s*\(|\bMODE_(?:ecb|rc4|des)\b|\b(?:aes|des|cipher)(?:[-_]?(?:128|192|256))?[/_.-](?:ecb|rc4|arc4|3des|desede|des)\b|\b(?:desede|3des|des)[-_/](?:cbc|ecb|cfb|ofb|ctr|gcm)\b)|\bDES\.new\s*\(|\b(?:ECB|RC4|ARC4|3DES|DESede|DES)\b'
+
+- id: CODE-005
+  category: code
+  severity: high
+  title: Server-side request forgery (SSRF) sink
+  description: Outbound HTTP request target is controlled by untrusted user input.
+  remediation: Allowlist trusted hosts and schemes, block private/metadata IP ranges, and avoid passing user-controlled URLs directly to HTTP clients.
+  pattern: '(?:^|[^.\w>:])(?:fetch|axios|got)\s*\(|\b(?:axios|requests|httpx)\.(?:get|post|put|delete|patch|head|request)\s*\(|\b(?:http|https)\.(?:get|request|Get|Post|NewRequest|NewRequestWithContext)\s*\(|\burllib\.request\.urlopen\s*\(|\bcurl_init\s*\('
+
+- id: CODE-006
+  category: code
+  severity: high
+  title: Path traversal sink
+  description: File system path passed to a file I/O sink is controlled by untrusted user input.
+  remediation: Resolve the canonical path within an allowed base directory and reject paths that escape it or use allowlisted file identifiers.
+  pattern: '\bfs(?:\.promises)?\.(?:readFile|readFileSync|writeFile|writeFileSync|createReadStream)\s*\(|\bres\.sendFile\s*\(|(?:^|[^.\w>:])(?:open|send_file|send_from_directory)\s*\(|\b(?:os\.(?:Open|ReadFile|WriteFile)|ioutil\.ReadFile|http\.ServeFile)\s*\(|\b(?:file_get_contents|fopen|readfile|include|require)\s*\('
+
+- id: CODE-007
+  category: code
+  severity: medium
+  title: Open redirect sink
+  description: Redirect destination is controlled by untrusted user input.
+  remediation: Restrict redirects to relative paths on the same origin or validate destinations against an explicit host allowlist.
+  pattern: '\b(?:res|response|NextResponse)\.redirect\s*\(|(?:^|[^.\w>:])(?:redirect|HttpResponseRedirect|header)\s*\(|\bhttp\.Redirect\s*\('

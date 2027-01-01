@@ -139,7 +139,11 @@ impl Scanner for CodeScanner {
                         m.start(),
                         m.as_str(),
                     );
-                    if flow == FlowKind::StaticLiteral {
+                    if matches!(rule.id.as_str(), "CODE-005" | "CODE-006" | "CODE-007") {
+                        if !matches!(flow, FlowKind::Tainted { .. }) {
+                            continue;
+                        }
+                    } else if flow == FlowKind::StaticLiteral {
                         continue;
                     }
                     let description = annotate_description(&rule.description, &flow);
@@ -225,7 +229,7 @@ impl Scanner for CodeScanner {
 fn sanitize_code_match(rule_id: &str, matched: &str) -> (String, usize) {
     let trimmed = matched.trim();
     let trim_offset = matched.len() - matched.trim_start().len();
-    if rule_id == "CODE-001" {
+    if matches!(rule_id, "CODE-001" | "CODE-005" | "CODE-006" | "CODE-007") {
         let sink = trimmed.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '_');
         let sink_offset = trim_offset + trimmed.len() - sink.len();
         let evidence = match sink.find('(') {
@@ -319,6 +323,32 @@ fn should_skip_match(
         "CODE-003" => {
             has_dompurify_sanitize(code_line) || has_dompurify_sanitize(previous_code_line)
         }
+        "CODE-006" => {
+            let sink = matched.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '_');
+            let sink_offset = matched.len() - sink.len();
+            let is_bare_open = sink
+                .strip_prefix("open")
+                .is_some_and(|rest| rest.trim_start().starts_with('('));
+            if is_bare_open {
+                let open_start = match_start + sink_offset;
+                let before = code_line[..open_start].trim_end();
+                return ext != "py"
+                    || before.ends_with('.')
+                    || before.ends_with("->")
+                    || before.ends_with("::");
+            }
+            false
+        }
+        "CODE-007" => {
+            let sink = matched.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '_');
+            if sink
+                .strip_prefix("header")
+                .is_some_and(|rest| rest.trim_start().starts_with('('))
+            {
+                return ext != "php";
+            }
+            false
+        }
         _ => false,
     }
 }
@@ -393,6 +423,56 @@ fn classify_sink_flow(
                 return flow.classify_call_args(code_lines, line_idx, open_col);
             }
             FlowKind::Unknown
+        }
+        "CODE-005" => {
+            let Some(open_col) = find_sink_open_paren(match_start, matched) else {
+                return FlowKind::Unknown;
+            };
+            let sink = matched.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '_');
+            let arg_idx = if sink.contains("NewRequestWithContext") {
+                2
+            } else if sink.contains("NewRequest")
+                || sink.contains("requests.request")
+                || sink.contains("httpx.request")
+            {
+                1
+            } else {
+                0
+            };
+            flow.classify_call_arg(code_lines, line_idx, open_col, arg_idx)
+        }
+        "CODE-006" => {
+            let Some(open_col) = find_sink_open_paren(match_start, matched) else {
+                return FlowKind::Unknown;
+            };
+            let sink = matched.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '_');
+            let arg_idx = if sink.contains("ServeFile") {
+                2
+            } else if sink.starts_with("send_from_directory") {
+                1
+            } else {
+                0
+            };
+            flow.classify_call_arg(code_lines, line_idx, open_col, arg_idx)
+        }
+        "CODE-007" => {
+            let Some(open_col) = find_sink_open_paren(match_start, matched) else {
+                return FlowKind::Unknown;
+            };
+            let sink = matched.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '_');
+            if sink.starts_with("http.Redirect") {
+                return flow.classify_call_arg(code_lines, line_idx, open_col, 2);
+            }
+            if sink.starts_with("header") {
+                let is_location = flow
+                    .call_arg_text(code_lines, line_idx, open_col, 0)
+                    .is_some_and(|arg| arg.to_ascii_lowercase().contains("location:"));
+                if !is_location {
+                    return FlowKind::Unknown;
+                }
+                return flow.classify_call_arg(code_lines, line_idx, open_col, 0);
+            }
+            flow.classify_call_args(code_lines, line_idx, open_col)
         }
         _ => FlowKind::Unknown,
     }
@@ -859,5 +939,77 @@ mod tests {
         let jsx_findings = scanner.scan_file(Path::new("app/View.tsx"), jsx);
         assert_eq!(jsx_findings.len(), 1);
         assert_eq!(jsx_findings[0].id, "CODE-003");
+    }
+
+    #[test]
+    fn flags_tainted_web_sinks_code_005_to_007_and_skips_untainted() {
+        let scanner = CodeScanner::new();
+
+        let js = concat!(
+            "const target = 'https://internal/' + req.query.path;\n",
+            "axios.get(target);\n",
+            "fs.readFile(path.join('/data', req.params.file));\n", // wolfgate:ignore CODE-006
+            "res.redirect(302, req.query.next);\n",                // wolfgate:ignore CODE-007
+            "axios.post('https://api.example.com', req.body);\n",
+            "fetch(process.env.API_URL);\n",
+            "fs.readFile(unknownPath);\n",
+            "window.open(req.query.url);\n",
+            "res.redirect('/home');\n",
+        );
+        let js_findings = scanner.scan_file(Path::new("app/routes.js"), js);
+        let js_summary: Vec<(&str, Severity)> = js_findings
+            .iter()
+            .map(|f| (f.id.as_str(), f.severity))
+            .collect();
+        assert_eq!(
+            js_summary,
+            vec![
+                ("CODE-005", Severity::High),
+                ("CODE-006", Severity::High),
+                ("CODE-007", Severity::Medium),
+            ]
+        );
+        assert!(js_findings[0].description.contains("req.query.path"));
+
+        let py = concat!(
+            "requests.get(request.args.get('url'))\n", // wolfgate:ignore CODE-005
+            "open(request.form['file'])\n",
+            "redirect(request.args['next'])\n", // wolfgate:ignore CODE-007
+            "requests.get('https://example.com')\n",
+            "db.open(request.form['file'])\n",
+        );
+        let py_ids: Vec<String> = scanner
+            .scan_file(Path::new("app/views.py"), py)
+            .into_iter()
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(py_ids, vec!["CODE-005", "CODE-006", "CODE-007"]);
+
+        let go = concat!(
+            "u := r.URL.Query().Get(\"u\")\n",
+            "http.NewRequest(\"GET\", u, nil)\n",
+            "os.ReadFile(u)\n",
+            "http.Redirect(w, r, u, 302)\n",
+            "http.NewRequest(\"GET\", \"https://example.com\", nil)\n",
+        );
+        let go_ids: Vec<String> = scanner
+            .scan_file(Path::new("app/handler.go"), go)
+            .into_iter()
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(go_ids, vec!["CODE-005", "CODE-006", "CODE-007"]);
+
+        let php = concat!(
+            "curl_init($_GET['url']);\n",           // wolfgate:ignore CODE-005
+            "file_get_contents($_POST['file']);\n", // wolfgate:ignore CODE-006
+            "header('Location: ' . $_GET['next']);\n",
+            "header('X-Custom: ' . $_GET['v']);\n",
+        );
+        let php_ids: Vec<String> = scanner
+            .scan_file(Path::new("app/index.php"), php)
+            .into_iter()
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(php_ids, vec!["CODE-005", "CODE-006", "CODE-007"]);
     }
 }

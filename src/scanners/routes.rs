@@ -5,8 +5,10 @@
 //! Go (`gin`, `echo`, `chi`), and PHP Laravel (`Route::*`).
 
 use crate::model::{compute_fingerprint, Finding, Location, Severity};
+use crate::scanners::project::ProjectContext;
 use regex::Regex;
 use std::path::Path;
+use std::sync::Arc;
 
 const PUBLIC_SEGMENTS: &[&str] = &[
     "health",
@@ -75,6 +77,7 @@ pub struct RouteGuardScanner {
     laravel_inline_middleware_regex: Regex,
     auth_guard_regex: Regex,
     file_guard_regex: Regex,
+    project: Option<Arc<ProjectContext>>,
 }
 
 impl Default for RouteGuardScanner {
@@ -139,7 +142,19 @@ impl RouteGuardScanner {
                 r"(?i)(?:\b(?:app|router|server|api)\.use\s*\([^)]*(?:auth|jwt|passport|protect|guard|verify)|\bAPIRouter\s*\([^)]*dependencies\s*=|\bbefore_request\b)",
             )
             .expect("file guard regex must be valid"),
+            project: None,
         }
+    }
+
+    /// Attaches a shared [`ProjectContext`] for cross-file middleware and router checks.
+    pub fn with_project_context(mut self, project: Option<Arc<ProjectContext>>) -> Self {
+        self.project = project;
+        self
+    }
+
+    /// Returns the attached [`ProjectContext`], if any.
+    pub fn project_context(&self) -> Option<&ProjectContext> {
+        self.project.as_deref()
     }
 
     /// Scans a single source file for unguarded API routes and appends `AUTH-004` findings.

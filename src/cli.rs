@@ -18,6 +18,7 @@ use crate::scanners::deps::{DepScanner, DependencyCoverage};
 use crate::scanners::docker::DockerScanner;
 use crate::scanners::iac::IacScanner;
 use crate::scanners::manifest::ManifestScanner;
+use crate::scanners::project::ProjectContext;
 use crate::scanners::secrets::SecretScanner;
 use crate::scanners::{
     collect_git_diff_files, collect_git_staged_blobs, filter_findings, run_scanners_on_files,
@@ -460,12 +461,13 @@ fn build_scanners(
     cache_dir: &Path,
     rules_dir: Option<&Path>,
     coverage: Arc<DependencyCoverage>,
+    project: Option<Arc<ProjectContext>>,
 ) -> Vec<Box<dyn Scanner>> {
     let mut scanners: Vec<Box<dyn Scanner>> = vec![
         Box::new(SecretScanner::new()),
-        Box::new(DockerScanner::new()),
+        Box::new(DockerScanner::new().with_project_context(project.clone())),
         Box::new(IacScanner::new()),
-        Box::new(ApiScanner::new()),
+        Box::new(ApiScanner::new().with_project_context(project)),
         Box::new(DbScanner::new()),
         Box::new(CodeScanner::new()),
         Box::new(CicdScanner::new()),
@@ -574,8 +576,14 @@ fn run_scan(args: ScanArgs) -> u8 {
             return EXIT_ERROR;
         }
     }
+    let project = match &scan_input {
+        ScanInput::StagedBlobs(_) => ProjectContext::for_git_index(&args.path).map(Arc::new),
+        ScanInput::Full | ScanInput::DiffFiles(_) => {
+            ProjectContext::for_working_tree(&args.path).map(Arc::new)
+        }
+    };
     let coverage = Arc::new(DependencyCoverage::default());
-    let scanners = build_scanners(&cache_dir, rules_dir, coverage.clone());
+    let scanners = build_scanners(&cache_dir, rules_dir, coverage.clone(), project);
     let mut findings = match scan_input {
         ScanInput::Full => run_scanners_with_excludes(&args.path, &scanners, &excludes),
         ScanInput::DiffFiles(files) => run_scanners_on_files(&args.path, &files, &scanners),
@@ -718,10 +726,12 @@ fn run_baseline_save(path: &Path, output: &Path, exclude: &[String]) -> u8 {
     let cache_dir = resolve_osv_cache_dir(&config);
     let mut excludes = config.exclude.clone();
     excludes.extend_from_slice(exclude);
+    let project = ProjectContext::for_working_tree(path).map(Arc::new);
     let scanners = build_scanners(
         &cache_dir,
         config.rules_dir.as_deref(),
         Arc::new(DependencyCoverage::default()),
+        project,
     );
     let findings = run_scanners_with_excludes(path, &scanners, &excludes);
     let findings = filter_findings(findings, &config.ignore_rules, &[]);

@@ -10,6 +10,7 @@ pub mod docker;
 pub mod flow;
 pub mod iac;
 pub mod manifest;
+pub mod project;
 pub mod routes;
 pub mod secrets;
 

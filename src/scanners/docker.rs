@@ -1,9 +1,11 @@
 //! Dockerfile and `.env` misconfiguration scanner.
 
 use crate::model::{compute_fingerprint, redact_secret, Finding, Location, Severity};
+use crate::scanners::project::ProjectContext;
 use crate::scanners::Scanner;
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 
 const ENV_TEMPLATE_SUFFIXES: &[&str] = &[".example", ".sample", ".template", ".dist"];
 
@@ -11,12 +13,25 @@ const ENV_PLACEHOLDERS: &[&str] = &["changeme", "example", "placeholder", "your_
 
 /// Scans Dockerfiles and committed `.env` files for common misconfigurations.
 #[derive(Debug, Default)]
-pub struct DockerScanner;
+pub struct DockerScanner {
+    project: Option<Arc<ProjectContext>>,
+}
 
 impl DockerScanner {
     /// Creates a new Dockerfile and `.env` scanner.
     pub fn new() -> Self {
-        Self
+        Self { project: None }
+    }
+
+    /// Attaches a shared [`ProjectContext`] for build-context checks.
+    pub fn with_project_context(mut self, project: Option<Arc<ProjectContext>>) -> Self {
+        self.project = project;
+        self
+    }
+
+    /// Returns the attached [`ProjectContext`], if any.
+    pub fn project_context(&self) -> Option<&ProjectContext> {
+        self.project.as_deref()
     }
 }
 

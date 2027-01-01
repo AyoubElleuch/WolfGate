@@ -1,11 +1,13 @@
 //! Static API transport, CORS, rate-limit, JWT, and session hygiene scanner.
 
 use crate::model::{compute_fingerprint, redact_secret, Finding, Location, Severity};
+use crate::scanners::project::ProjectContext;
 use crate::scanners::routes::RouteGuardScanner;
 use crate::scanners::Scanner;
 use regex::Regex;
 use serde::Deserialize;
 use std::path::Path;
+use std::sync::Arc;
 
 const BUILTIN_API_RULES_YAML: &str = include_str!("../../rules/api.yml");
 
@@ -83,6 +85,12 @@ impl ApiScanner {
             plain_http_regex,
             route_scanner: RouteGuardScanner::new(),
         }
+    }
+
+    /// Attaches a shared [`ProjectContext`] to the underlying route auth-guard scanner.
+    pub fn with_project_context(mut self, project: Option<Arc<ProjectContext>>) -> Self {
+        self.route_scanner = self.route_scanner.with_project_context(project);
+        self
     }
 }
 

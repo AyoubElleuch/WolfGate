@@ -85,7 +85,11 @@ const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
         "high",
         "Broad DB grant, missing/disabled RLS, or admin role",
     ),
-    ("DB-004", "critical", "String-interpolated SQL query"),
+    (
+        "DB-004",
+        "critical",
+        "String-built or interpolated SQL query",
+    ),
     ("DB-005", "medium", "Disabled DB timeout or pool cap"),
     (
         "CODE-001",

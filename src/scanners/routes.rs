@@ -95,7 +95,7 @@ impl RouteGuardScanner {
             )
             .expect("express route regex must be valid"),
             py_route_regex: Regex::new(
-                r#"(?i)@\s*(?:app|router|bp|blueprint)\.(get|post|put|patch|delete)\s*\(\s*["']([^"']+)["']"#,
+                r#"(?i)@\s*([a-z_][a-z0-9_]*)\.(get|post|put|patch|delete)\s*\(\s*["']([^"']*)["']"#,
             )
             .expect("python route regex must be valid"),
             flask_route_start_regex: Regex::new(r"(?i)@\s*(?:app|router|bp|blueprint)\.route\s*\(")
@@ -139,7 +139,7 @@ impl RouteGuardScanner {
             )
             .expect("auth guard regex must be valid"),
             file_guard_regex: Regex::new(
-                r"(?i)(?:\b(?:app|router|server|api)\.use\s*\([^)]*(?:auth|jwt|passport|protect|guard|verify)|\bAPIRouter\s*\([^)]*dependencies\s*=|\bbefore_request\b)",
+                r"(?i)\bbefore_request\b",
             )
             .expect("file guard regex must be valid"),
             project: None,
@@ -202,17 +202,23 @@ impl RouteGuardScanner {
             return;
         }
 
-        let stripped_js_lines: Vec<String>;
         let local_express_uses = if is_py {
             Vec::new()
         } else {
             let joined = lines.join("\n");
             let stripped = strip_js_comments(&joined, false);
-            stripped_js_lines = stripped.lines().map(str::to_string).collect();
-            let refs: Vec<&str> = stripped_js_lines.iter().map(String::as_str).collect();
+            let stripped_lines: Vec<String> = stripped.lines().map(str::to_string).collect();
+            let refs: Vec<&str> = stripped_lines.iter().map(String::as_str).collect();
             parse_express_uses(&refs)
         };
+        let local_fastapi_routers = if is_py {
+            parse_fastapi_routers(lines)
+        } else {
+            std::collections::HashMap::new()
+        };
         let mut cross_file_mount_guarded: Option<bool> = None;
+        let mut py_cross_file_cache: std::collections::HashMap<String, bool> =
+            std::collections::HashMap::new();
 
         for (idx, line) in lines.iter().enumerate() {
             if is_comment_line(line, is_py) {
@@ -223,13 +229,20 @@ impl RouteGuardScanner {
                     let Some(full) = caps.get(0) else {
                         continue;
                     };
+                    let recv = caps.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
                     let method = caps
-                        .get(1)
+                        .get(2)
                         .map(|m| m.as_str())
                         .unwrap_or("")
                         .to_ascii_uppercase();
-                    let path = caps.get(2).map(|m| m.as_str()).unwrap_or("").to_string();
-                    (String::new(), vec![method], path, full.start(), idx)
+                    let raw_path = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+                    let path = combine_fastapi_prefix(
+                        local_fastapi_routers
+                            .get(&recv)
+                            .and_then(|r| r.prefix.as_deref()),
+                        raw_path,
+                    );
+                    (recv, vec![method], path, full.start(), idx)
                 } else if let Some((path, methods, start_col, end_idx)) =
                     self.parse_flask_route_decorator(lines, idx)
                 {
@@ -262,6 +275,13 @@ impl RouteGuardScanner {
 
             if !is_py
                 && express_route_guarded_locally(&local_express_uses, &receiver, &route_path, idx)
+            {
+                continue;
+            }
+            if is_py
+                && local_fastapi_routers
+                    .get(&receiver)
+                    .is_some_and(|r| r.has_auth_dep)
             {
                 continue;
             }
@@ -335,6 +355,18 @@ impl RouteGuardScanner {
                         .is_some_and(|p| express_router_guarded_by_mounts(p, file_str))
                 });
                 if mounted_guarded {
+                    continue;
+                }
+            } else if !receiver.is_empty() {
+                let included_guarded =
+                    *py_cross_file_cache
+                        .entry(receiver.clone())
+                        .or_insert_with(|| {
+                            self.project.as_deref().is_some_and(|p| {
+                                fastapi_router_guarded_by_includes(p, file_str, &receiver)
+                            })
+                        });
+                if included_guarded {
                     continue;
                 }
             }
@@ -756,6 +788,287 @@ fn nextjs_route_path(file_str: &str) -> Option<String> {
     } else {
         Some(format!("/{}", route_segments.join("/")))
     }
+}
+
+struct FastApiRouterInfo {
+    prefix: Option<String>,
+    has_auth_dep: bool,
+}
+
+fn parse_fastapi_routers(lines: &[&str]) -> std::collections::HashMap<String, FastApiRouterInfo> {
+    static ROUTER_DEF_RE: OnceLock<Regex> = OnceLock::new();
+    static PREFIX_RE: OnceLock<Regex> = OnceLock::new();
+
+    let def_re = ROUTER_DEF_RE.get_or_init(|| {
+        Regex::new(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:fastapi\.)?APIRouter\s*\(")
+            .expect("fastapi router def regex valid")
+    });
+    let prefix_re = PREFIX_RE.get_or_init(|| {
+        Regex::new(r#"\bprefix\s*=\s*["']([^"']*)["']"#).expect("fastapi prefix regex valid")
+    });
+
+    let mut routers = std::collections::HashMap::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if is_comment_line(line, true) {
+            continue;
+        }
+        let Some(caps) = def_re.captures(line) else {
+            continue;
+        };
+        let Some(full) = caps.get(0) else {
+            continue;
+        };
+        let var = caps.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
+        let Some((args, _)) = collect_balanced_parens(lines, idx, full.end(), 12) else {
+            continue;
+        };
+        let prefix = prefix_re
+            .captures(&args)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().to_string());
+        let has_auth_dep = fastapi_args_have_auth_dep(&args);
+        routers.insert(
+            var,
+            FastApiRouterInfo {
+                prefix,
+                has_auth_dep,
+            },
+        );
+    }
+    routers
+}
+
+fn combine_fastapi_prefix(prefix: Option<&str>, route_path: &str) -> String {
+    match prefix {
+        Some(p) if !p.is_empty() => {
+            let p_trim = p.trim_end_matches('/');
+            if route_path.is_empty() || route_path == "/" {
+                if p_trim.is_empty() {
+                    "/".to_string()
+                } else {
+                    p_trim.to_string()
+                }
+            } else if route_path.starts_with('/') {
+                format!("{p_trim}{route_path}")
+            } else {
+                format!("{p_trim}/{route_path}")
+            }
+        }
+        _ => route_path.to_string(),
+    }
+}
+
+fn fastapi_args_have_auth_dep(args: &str) -> bool {
+    static DEPS_RE: OnceLock<Regex> = OnceLock::new();
+    static AUTH_DEP_RE: OnceLock<Regex> = OnceLock::new();
+
+    let deps_re = DEPS_RE
+        .get_or_init(|| Regex::new(r"\bdependencies\s*=\s*\[").expect("fastapi deps regex valid"));
+    let Some(m) = deps_re.find(args) else {
+        return false;
+    };
+    let rest = &args[m.end()..];
+    let mut depth = 1usize;
+    let mut end = rest.len();
+    for (idx, b) in rest.bytes().enumerate() {
+        match b {
+            b'[' => depth += 1,
+            b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    end = idx;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let deps_body = &rest[..end];
+    let auth_re = AUTH_DEP_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:Security\s*\(|Depends\s*\([^)]*(?:auth|user|token|session|perm|role|jwt|admin|login|guard|protect|verify|api_?key))",
+        )
+        .expect("fastapi auth dep regex valid")
+    });
+    auth_re.is_match(deps_body)
+}
+
+fn fastapi_router_guarded_by_includes(
+    project: &ProjectContext,
+    target_file: &str,
+    router_var: &str,
+) -> bool {
+    static INCLUDE_RE: OnceLock<Regex> = OnceLock::new();
+    let include_re = INCLUDE_RE.get_or_init(|| {
+        Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\.include_router\s*\(")
+            .expect("fastapi include_router regex valid")
+    });
+
+    let norm_target = target_file.replace('\\', "/");
+    let norm_target = norm_target.trim_start_matches("./");
+    let mut guarded = 0usize;
+    let mut unguarded = 0usize;
+
+    for rel in project.list_files() {
+        if rel == norm_target {
+            continue;
+        }
+        if !Path::new(rel)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("py"))
+        {
+            continue;
+        }
+        let Some(content) = project.read(rel) else {
+            continue;
+        };
+        let refs = find_py_router_refs(rel, &content, norm_target, router_var);
+        if refs.is_empty() {
+            continue;
+        }
+
+        let lines: Vec<&str> = content.lines().collect();
+        let parent_routers = parse_fastapi_routers(&lines);
+        for (idx, line) in lines.iter().enumerate() {
+            if is_comment_line(line, true) {
+                continue;
+            }
+            for caps in include_re.captures_iter(line) {
+                let Some(full) = caps.get(0) else {
+                    continue;
+                };
+                let parent_var = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let Some((args_body, _)) = collect_balanced_parens(&lines, idx, full.end(), 12)
+                else {
+                    continue;
+                };
+                let args = split_top_level_args(&args_body);
+                let Some(first_arg) = args.first() else {
+                    continue;
+                };
+                let target_expr = first_arg
+                    .split_once('=')
+                    .map(|(_, v)| v.trim())
+                    .unwrap_or(first_arg.trim());
+                if !refs.iter().any(|r| r == target_expr) {
+                    continue;
+                }
+                let parent_guarded = parent_routers
+                    .get(parent_var)
+                    .is_some_and(|r| r.has_auth_dep);
+                if fastapi_args_have_auth_dep(&args_body) || parent_guarded {
+                    guarded += 1;
+                } else {
+                    unguarded += 1;
+                }
+            }
+        }
+    }
+
+    guarded > 0 && unguarded == 0
+}
+
+fn find_py_router_refs(
+    importer_rel: &str,
+    content: &str,
+    target_rel: &str,
+    router_var: &str,
+) -> Vec<String> {
+    static FROM_IMPORT_RE: OnceLock<Regex> = OnceLock::new();
+    static IMPORT_MOD_RE: OnceLock<Regex> = OnceLock::new();
+    let from_re = FROM_IMPORT_RE.get_or_init(|| {
+        Regex::new(r"^\s*from\s+(\.+[A-Za-z0-9_.]*|[A-Za-z_][A-Za-z0-9_.]*)\s+import\s+(.+)$")
+            .expect("py from-import regex valid")
+    });
+    let mod_re = IMPORT_MOD_RE.get_or_init(|| {
+        Regex::new(r"^\s*import\s+([A-Za-z_][A-Za-z0-9_.]*)(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?")
+            .expect("py import regex valid")
+    });
+
+    let mut refs = Vec::new();
+    for line in content.lines() {
+        let code = line.split('#').next().unwrap_or("");
+        if let Some(caps) = from_re.captures(code) {
+            let module = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let items = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let items = items.trim().trim_matches(|c| c == '(' || c == ')');
+
+            if py_module_resolves_to(importer_rel, module, target_rel) {
+                for item in items.split(',') {
+                    let (orig, alias) = match item.split_once(" as ") {
+                        Some((o, a)) => (o.trim(), a.trim()),
+                        None => (item.trim(), item.trim()),
+                    };
+                    if orig == router_var && !alias.is_empty() {
+                        refs.push(alias.to_string());
+                    }
+                }
+            } else {
+                // Handle `from .routes import users` -> `users.<router_var>`.
+                for item in items.split(',') {
+                    let (orig, alias) = match item.split_once(" as ") {
+                        Some((o, a)) => (o.trim(), a.trim()),
+                        None => (item.trim(), item.trim()),
+                    };
+                    let joined = if module.ends_with('.') {
+                        format!("{module}{orig}")
+                    } else {
+                        format!("{module}.{orig}")
+                    };
+                    if !orig.is_empty()
+                        && !alias.is_empty()
+                        && py_module_resolves_to(importer_rel, &joined, target_rel)
+                    {
+                        refs.push(format!("{alias}.{router_var}"));
+                    }
+                }
+            }
+        } else if let Some(caps) = mod_re.captures(code) {
+            let module = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let alias = caps.get(2).map(|m| m.as_str()).unwrap_or(module);
+            if py_module_resolves_to(importer_rel, module, target_rel) {
+                refs.push(format!("{alias}.{router_var}"));
+            }
+        }
+    }
+    refs
+}
+
+fn py_module_resolves_to(importer_rel: &str, module: &str, target_rel: &str) -> bool {
+    let target_no_ext = target_rel
+        .strip_suffix("/__init__.py")
+        .or_else(|| target_rel.strip_suffix(".py"))
+        .unwrap_or(target_rel);
+
+    let leading_dots = module.bytes().take_while(|&b| b == b'.').count();
+    let rest = &module[leading_dots..];
+
+    let resolved = if leading_dots > 0 {
+        let mut parts: Vec<&str> = importer_rel
+            .rsplit_once('/')
+            .map(|(dir, _)| dir.split('/').filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
+        for _ in 1..leading_dots {
+            if parts.pop().is_none() {
+                return false;
+            }
+        }
+        for seg in rest.split('.').filter(|s| !s.is_empty()) {
+            parts.push(seg);
+        }
+        parts.join("/")
+    } else {
+        rest.replace('.', "/")
+    };
+
+    if resolved.is_empty() {
+        return false;
+    }
+    resolved == target_no_ext
+        || target_no_ext
+            .strip_suffix(&resolved)
+            .is_some_and(|prefix| prefix.ends_with('/'))
 }
 
 struct ExpressUseCall {
@@ -1671,6 +1984,89 @@ app.use('/public-items', cors(), itemsRouter);
             &mut orphan_findings,
         );
         assert_eq!(orphan_findings.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fastapi_per_router_scoping_and_cross_file_include_router() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "wolfgate_fastapi_scope_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(dir.join("app/routes")).expect("create routes dir");
+
+        // 1. Local per-router scoping: arbitrary var names, non-auth dep does not suppress,
+        //    guarded router does not mask sibling unguarded router in the same file.
+        let local_py = "\
+admin_api = APIRouter(prefix='/admin', dependencies=[Depends(require_auth)])
+db_api = APIRouter(prefix='/items', dependencies=[Depends(get_db)])
+
+@admin_api.delete('/users')
+def del_user():
+    return {'ok': True}
+
+@db_api.post('/create')
+def create_item():
+    return {'ok': True}
+
+@db_api.delete('/safe')
+def safe_del(user = Depends(get_current_user)):
+    return {'ok': True}
+";
+        let local_scanner = RouteGuardScanner::new();
+        let mut local_findings = Vec::new();
+        local_scanner.scan_file(
+            Path::new("app/routes/local.py"),
+            "app/routes/local.py",
+            local_py,
+            &mut local_findings,
+        );
+        assert_eq!(local_findings.len(), 1);
+        assert_eq!(local_findings[0].location.line, Some(8));
+
+        // 2. Cross-file include_router: guarded router suppressed, conflicting router flagged.
+        let users_py = "users_router = APIRouter(prefix='/users')\n\n@users_router.delete('/{uid}')\ndef delete_user(uid: int):\n    return uid\n";
+        let orders_py = "orders_router = APIRouter()\n\n@orders_router.post('/orders')\ndef create_order():\n    return {}\n";
+        let main_py = "\
+from app.routes.users import users_router as u_router
+from app.routes import orders
+
+app.include_router(u_router, dependencies=[Depends(require_auth)])
+app.include_router(orders.orders_router, dependencies=[Depends(require_auth)])
+app.include_router(orders.orders_router)
+";
+        fs::write(dir.join("app/routes/users.py"), users_py).expect("write users.py");
+        fs::write(dir.join("app/routes/orders.py"), orders_py).expect("write orders.py");
+        fs::write(dir.join("app/main.py"), main_py).expect("write main.py");
+
+        let scanner = RouteGuardScanner::new()
+            .with_project_context(ProjectContext::for_working_tree(&dir).map(Arc::new));
+
+        let mut users_findings = Vec::new();
+        scanner.scan_file(
+            Path::new("app/routes/users.py"),
+            "app/routes/users.py",
+            users_py,
+            &mut users_findings,
+        );
+        assert!(users_findings.is_empty());
+
+        let mut orders_findings = Vec::new();
+        scanner.scan_file(
+            Path::new("app/routes/orders.py"),
+            "app/routes/orders.py",
+            orders_py,
+            &mut orders_findings,
+        );
+        assert_eq!(orders_findings.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

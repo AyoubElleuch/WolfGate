@@ -142,6 +142,16 @@ const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
         "Open 0.0.0.0/0 Terraform ingress on sensitive port",
     ),
     (
+        "IAC-005",
+        "high",
+        "Risky Docker Compose capabilities, security_opt, or host namespace",
+    ),
+    (
+        "IAC-006",
+        "high",
+        "Risky Kubernetes privilege escalation, capabilities, or hostIPC",
+    ),
+    (
         "PKG-001",
         "critical",
         "Install script pipes to shell or uses HTTP tarball",

@@ -6,15 +6,20 @@ use regex::Regex;
 use std::path::Path;
 
 const SENSITIVE_INGRESS_PORTS: &[i32] = &[22, 3389, 1433, 3306, 5432, 6379, 27017];
+const DANGEROUS_CAPS: &[&str] = &["ALL", "SYS_ADMIN", "SYS_MODULE", "SYS_PTRACE", "NET_ADMIN"];
 
 /// Scans Docker Compose, Kubernetes YAML manifests, and Terraform `.tf` files for security risks.
 pub struct IacScanner {
     privileged_regex: Regex,
     network_mode_host_regex: Regex,
     docker_sock_regex: Regex,
+    compose_pid_host_regex: Regex,
+    compose_ipc_host_regex: Regex,
     run_as_root_regex: Regex,
     host_network_regex: Regex,
     host_pid_regex: Regex,
+    host_ipc_regex: Regex,
+    allow_priv_esc_regex: Regex,
     rbac_inline_wildcard_regex: Regex,
     rbac_list_key_regex: Regex,
     tf_public_acl_regex: Regex,
@@ -42,12 +47,22 @@ impl IacScanner {
                 .expect("network_mode regex must be valid"),
             docker_sock_regex: Regex::new(r"(?i)docker\.sock\b")
                 .expect("docker.sock regex must be valid"),
+            compose_pid_host_regex: Regex::new(r#"(?i)^\s*pid\s*:\s*["']?host["']?\s*$"#)
+                .expect("compose pid host regex must be valid"),
+            compose_ipc_host_regex: Regex::new(r#"(?i)^\s*ipc\s*:\s*["']?host["']?\s*$"#)
+                .expect("compose ipc host regex must be valid"),
             run_as_root_regex: Regex::new(r"^\s*runAsUser\s*:\s*0\s*$")
                 .expect("runAsUser regex must be valid"),
             host_network_regex: Regex::new(r#"(?i)^\s*hostNetwork\s*:\s*["']?true["']?\s*$"#)
                 .expect("hostNetwork regex must be valid"),
             host_pid_regex: Regex::new(r#"(?i)^\s*hostPID\s*:\s*["']?true["']?\s*$"#)
                 .expect("hostPID regex must be valid"),
+            host_ipc_regex: Regex::new(r#"(?i)^\s*hostIPC\s*:\s*["']?true["']?\s*$"#)
+                .expect("hostIPC regex must be valid"),
+            allow_priv_esc_regex: Regex::new(
+                r#"(?i)^\s*allowPrivilegeEscalation\s*:\s*["']?true["']?\s*$"#,
+            )
+            .expect("allowPrivilegeEscalation regex must be valid"),
             rbac_inline_wildcard_regex: Regex::new(
                 r#"(?i)^\s*(?:-\s+)?(?:apiGroups|resources|verbs)\s*:\s*\[(?:[^\]]*,)?\s*["']?\*["']?\s*(?:,[^\]]*)?\]"#,
             )
@@ -78,41 +93,144 @@ impl IacScanner {
     }
 
     fn scan_compose(&self, file_str: &str, content: &str) -> Vec<Finding> {
+        enum ComposeList {
+            CapAdd(usize),
+            SecurityOpt(usize),
+        }
+
         let mut findings = Vec::new();
+        let mut active_list: Option<ComposeList> = None;
+
         for (idx, raw_line) in content.lines().enumerate() {
             let line = strip_yaml_comment(raw_line);
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
+            let indent = line.len() - line.trim_start_matches(' ').len();
+            let line_num = idx + 1;
+
+            if let Some(ref list_state) = active_list {
+                let key_indent = match *list_state {
+                    ComposeList::CapAdd(i) | ComposeList::SecurityOpt(i) => i,
+                };
+                if indent < key_indent || (indent == key_indent && !trimmed.starts_with('-')) {
+                    active_list = None;
+                } else if let Some(item) = trimmed.strip_prefix('-') {
+                    let val = item.trim();
+                    match list_state {
+                        ComposeList::CapAdd(_) if is_dangerous_cap(val) => {
+                            findings.push(make_finding(
+                                "IAC-005",
+                                file_str,
+                                line_num,
+                                "Dangerous Linux capability added in Compose service",
+                                "Granting high-privilege capabilities (`ALL`, `SYS_ADMIN`, `SYS_MODULE`, `SYS_PTRACE`, `NET_ADMIN`) weakens container isolation.",
+                                "Drop unused capabilities with `cap_drop: [ALL]` and add only minimal capabilities.",
+                                trimmed,
+                            ));
+                            continue;
+                        }
+                        ComposeList::SecurityOpt(_) if is_unconfined_security_opt(val) => {
+                            findings.push(make_finding(
+                                "IAC-005",
+                                file_str,
+                                line_num,
+                                "Unconfined seccomp/AppArmor profile in Compose service",
+                                "Setting `seccomp:unconfined` or `apparmor:unconfined` disables kernel sandboxing for the container.",
+                                "Use the default seccomp/AppArmor profile or a restrictive custom profile.",
+                                trimmed,
+                            ));
+                            continue;
+                        }
+                        _ => continue,
+                    }
+                }
+            }
+
+            if let Some((key, val)) = split_yaml_key_val(trimmed) {
+                if key.eq_ignore_ascii_case("cap_add") {
+                    if val.is_empty() {
+                        active_list = Some(ComposeList::CapAdd(indent));
+                    } else if let Some(items) = extract_inline_yaml_list(val) {
+                        if items.into_iter().any(is_dangerous_cap) {
+                            findings.push(make_finding(
+                                "IAC-005",
+                                file_str,
+                                line_num,
+                                "Dangerous Linux capability added in Compose service",
+                                "Granting high-privilege capabilities (`ALL`, `SYS_ADMIN`, `SYS_MODULE`, `SYS_PTRACE`, `NET_ADMIN`) weakens container isolation.",
+                                "Drop unused capabilities with `cap_drop: [ALL]` and add only minimal capabilities.",
+                                trimmed,
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                if key.eq_ignore_ascii_case("security_opt") {
+                    if val.is_empty() {
+                        active_list = Some(ComposeList::SecurityOpt(indent));
+                    } else if let Some(items) = extract_inline_yaml_list(val) {
+                        if items.into_iter().any(is_unconfined_security_opt) {
+                            findings.push(make_finding(
+                                "IAC-005",
+                                file_str,
+                                line_num,
+                                "Unconfined seccomp/AppArmor profile in Compose service",
+                                "Setting `seccomp:unconfined` or `apparmor:unconfined` disables kernel sandboxing for the container.",
+                                "Use the default seccomp/AppArmor profile or a restrictive custom profile.",
+                                trimmed,
+                            ));
+                        }
+                    }
+                    continue;
+                }
+            }
 
             let detail = if self.privileged_regex.is_match(line) {
                 Some((
+                    "IAC-001",
                     "Privileged Docker Compose service",
                     "Running a container with `privileged: true` grants full host device access.",
                     "Remove `privileged: true` and grant only required Linux capabilities.",
                 ))
             } else if self.network_mode_host_regex.is_match(line) {
                 Some((
+                    "IAC-001",
                     "Host network mode in Docker Compose",
                     "`network_mode: host` shares the host network stack and bypasses container network isolation.",
                     "Use a dedicated bridge network and publish only required ports.",
                 ))
             } else if self.docker_sock_regex.is_match(line) {
                 Some((
+                    "IAC-001",
                     "Docker socket mounted in Compose service",
                     "Mounting `docker.sock` gives the container root-equivalent control over the Docker host.",
                     "Remove the `docker.sock` mount or isolate behind a restricted proxy.",
+                ))
+            } else if self.compose_pid_host_regex.is_match(line) {
+                Some((
+                    "IAC-005",
+                    "Host PID namespace shared in Compose service",
+                    "`pid: host` exposes host processes to the container.",
+                    "Remove `pid: host` to keep the container in an isolated PID namespace.",
+                ))
+            } else if self.compose_ipc_host_regex.is_match(line) {
+                Some((
+                    "IAC-005",
+                    "Host IPC namespace shared in Compose service",
+                    "`ipc: host` shares host inter-process communication memory with the container.",
+                    "Remove `ipc: host` to isolate container shared memory from the host.",
                 ))
             } else {
                 None
             };
 
-            if let Some((title, description, remediation)) = detail {
+            if let Some((rule_id, title, description, remediation)) = detail {
                 findings.push(make_finding(
-                    "IAC-001",
+                    rule_id,
                     file_str,
-                    idx + 1,
+                    line_num,
                     title,
                     description,
                     remediation,
@@ -179,6 +297,8 @@ impl IacScanner {
         let is_rbac_role =
             kind_name.eq_ignore_ascii_case("Role") || kind_name.eq_ignore_ascii_case("ClusterRole");
         let mut rbac_list_indent: Option<usize> = None;
+        let mut k8s_caps_indent: Option<usize> = None;
+        let mut k8s_caps_add_indent: Option<usize> = None;
 
         for (rel_idx, raw_line) in doc_lines.iter().enumerate() {
             let line = strip_yaml_comment(raw_line);
@@ -188,6 +308,57 @@ impl IacScanner {
             }
             let indent = line.len() - line.trim_start_matches(' ').len();
             let line_num = line_offset + rel_idx + 1;
+
+            if let Some(caps_indent) = k8s_caps_indent {
+                if indent <= caps_indent {
+                    k8s_caps_indent = None;
+                    k8s_caps_add_indent = None;
+                }
+            }
+            if let Some(add_indent) = k8s_caps_add_indent {
+                if indent < add_indent || (indent == add_indent && !trimmed.starts_with('-')) {
+                    k8s_caps_add_indent = None;
+                } else if let Some(item) = trimmed.strip_prefix('-') {
+                    if is_dangerous_cap(item.trim()) {
+                        findings.push(make_finding(
+                            "IAC-006",
+                            file_str,
+                            line_num,
+                            "Dangerous Kubernetes Linux capability added",
+                            "Adding high-privilege capabilities (`ALL`, `SYS_ADMIN`, `SYS_MODULE`, `SYS_PTRACE`, `NET_ADMIN`) weakens pod isolation.",
+                            "Drop all capabilities and add only minimal required capabilities.",
+                            trimmed,
+                        ));
+                    }
+                    continue;
+                }
+            }
+
+            if let Some((key, val)) = split_yaml_key_val(trimmed) {
+                if key.eq_ignore_ascii_case("capabilities") && val.is_empty() {
+                    k8s_caps_indent = Some(indent);
+                    k8s_caps_add_indent = None;
+                    continue;
+                }
+                if k8s_caps_indent.is_some() && key.eq_ignore_ascii_case("add") {
+                    if val.is_empty() {
+                        k8s_caps_add_indent = Some(indent);
+                    } else if let Some(items) = extract_inline_yaml_list(val) {
+                        if items.into_iter().any(is_dangerous_cap) {
+                            findings.push(make_finding(
+                                "IAC-006",
+                                file_str,
+                                line_num,
+                                "Dangerous Kubernetes Linux capability added",
+                                "Adding high-privilege capabilities (`ALL`, `SYS_ADMIN`, `SYS_MODULE`, `SYS_PTRACE`, `NET_ADMIN`) weakens pod isolation.",
+                                "Drop all capabilities and add only minimal required capabilities.",
+                                trimmed,
+                            ));
+                        }
+                    }
+                    continue;
+                }
+            }
 
             if let Some(key_indent) = rbac_list_indent {
                 if indent < key_indent || (indent == key_indent && !trimmed.starts_with('-')) {
@@ -216,30 +387,49 @@ impl IacScanner {
 
             let detail = if self.privileged_regex.is_match(line) {
                 Some((
+                    "IAC-002",
                     "Privileged Kubernetes container",
                     "`privileged: true` grants the container full host capabilities and device access.",
                     "Set `privileged: false` and drop unneeded Linux capabilities.",
                 ))
             } else if self.run_as_root_regex.is_match(line) {
                 Some((
+                    "IAC-002",
                     "Kubernetes container runs as root (UID 0)",
                     "`runAsUser: 0` runs the container process as root.",
                     "Set `runAsNonRoot: true` and a non-zero `runAsUser`.",
                 ))
             } else if self.host_network_regex.is_match(line) {
                 Some((
+                    "IAC-002",
                     "Kubernetes pod uses hostNetwork",
                     "`hostNetwork: true` exposes host network interfaces and bypasses NetworkPolicies.",
                     "Set `hostNetwork: false` unless host-level networking is strictly required.",
                 ))
             } else if self.host_pid_regex.is_match(line) {
                 Some((
+                    "IAC-002",
                     "Kubernetes pod uses hostPID",
                     "`hostPID: true` shares the host process namespace with the container.",
                     "Set `hostPID: false` to isolate container processes from the host.",
                 ))
+            } else if self.allow_priv_esc_regex.is_match(line) {
+                Some((
+                    "IAC-006",
+                    "Kubernetes container allows privilege escalation",
+                    "`allowPrivilegeEscalation: true` permits a process to gain more privileges than its parent.",
+                    "Set `allowPrivilegeEscalation: false` in `securityContext`.",
+                ))
+            } else if self.host_ipc_regex.is_match(line) {
+                Some((
+                    "IAC-006",
+                    "Kubernetes pod uses hostIPC",
+                    "`hostIPC: true` shares the host IPC namespace and shared memory with the container.",
+                    "Set `hostIPC: false` to isolate pod IPC from the host.",
+                ))
             } else if is_rbac_role && self.rbac_inline_wildcard_regex.is_match(line) {
                 Some((
+                    "IAC-002",
                     "Wildcard Kubernetes RBAC permission",
                     "Granting `*` in RBAC `apiGroups`, `resources`, or `verbs` allows broad cluster or namespace takeover.",
                     "Replace `*` with explicit least-privilege API groups, resources, and verbs.",
@@ -248,9 +438,9 @@ impl IacScanner {
                 None
             };
 
-            if let Some((title, description, remediation)) = detail {
+            if let Some((rule_id, title, description, remediation)) = detail {
                 findings.push(make_finding(
-                    "IAC-002",
+                    rule_id,
                     file_str,
                     line_num,
                     title,
@@ -592,6 +782,52 @@ fn count_hcl_braces(line: &str) -> (usize, usize) {
     (opens, closes)
 }
 
+fn split_yaml_key_val(trimmed: &str) -> Option<(&str, &str)> {
+    let cleaned = trimmed
+        .strip_prefix('-')
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    let (key, val) = cleaned.split_once(':')?;
+    let key = key.trim();
+    if key.is_empty() || key.contains(' ') {
+        return None;
+    }
+    Some((key, val.trim()))
+}
+
+fn extract_inline_yaml_list(val: &str) -> Option<Vec<&str>> {
+    let inner = val.strip_prefix('[')?.strip_suffix(']')?;
+    Some(
+        inner
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect(),
+    )
+}
+
+fn is_dangerous_cap(raw: &str) -> bool {
+    let cleaned = raw
+        .trim()
+        .trim_matches(['"', '\''])
+        .trim()
+        .to_ascii_uppercase();
+    let without_cap = cleaned.strip_prefix("CAP_").unwrap_or(&cleaned);
+    DANGEROUS_CAPS.contains(&without_cap)
+}
+
+fn is_unconfined_security_opt(raw: &str) -> bool {
+    let cleaned = raw
+        .trim()
+        .trim_matches(['"', '\''])
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        cleaned.as_str(),
+        "seccomp:unconfined" | "seccomp=unconfined" | "apparmor:unconfined" | "apparmor=unconfined"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -777,5 +1013,95 @@ resource "aws_security_group_rule" "all_ports_open" {
             strip_yaml_comment(r#"key: "escaped \" # not comment" # real comment"#).trim_end(),
             r#"key: "escaped \" # not comment""#
         );
+    }
+
+    #[test]
+    fn flags_iac_005_compose_and_iac_006_k8s_hardening_and_skips_clean_cases() {
+        let scanner = IacScanner::new();
+
+        let compose_vuln = "\
+services:
+  app:
+    cap_add: [SYS_ADMIN]
+    security_opt:
+      - seccomp:unconfined
+    pid: host
+    ipc: host
+  worker:
+    cap_add:
+      - NET_ADMIN
+    # pid: host
+    security_opt: [apparmor:unconfined]
+";
+        let compose_findings = scanner.scan_file(Path::new("docker-compose.yml"), compose_vuln);
+        assert!(compose_findings.iter().all(|f| f.id == "IAC-005"));
+        let compose_lines: Vec<Option<usize>> =
+            compose_findings.iter().map(|f| f.location.line).collect();
+        assert_eq!(
+            compose_lines,
+            vec![Some(3), Some(5), Some(6), Some(7), Some(10), Some(12)]
+        );
+
+        let compose_clean = "\
+services:
+  app:
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt:
+      - no-new-privileges:true
+";
+        assert!(scanner
+            .scan_file(Path::new("docker-compose.yml"), compose_clean)
+            .is_empty());
+
+        let k8s_vuln = "\
+apiVersion: v1
+kind: Pod
+spec:
+  hostIPC: true
+  hostPID: true
+  containers:
+    - name: app
+      securityContext:
+        allowPrivilegeEscalation: true
+        capabilities:
+          drop: [ALL]
+          add:
+            - SYS_PTRACE
+            - NET_BIND_SERVICE
+    - name: sidecar
+      securityContext:
+        capabilities:
+          add: [ALL]
+";
+        let k8s_findings = scanner.scan_file(Path::new("k8s/pod.yaml"), k8s_vuln);
+        let iac6: Vec<Option<usize>> = k8s_findings
+            .iter()
+            .filter(|f| f.id == "IAC-006")
+            .map(|f| f.location.line)
+            .collect();
+        let iac2: Vec<Option<usize>> = k8s_findings
+            .iter()
+            .filter(|f| f.id == "IAC-002")
+            .map(|f| f.location.line)
+            .collect();
+        assert_eq!(iac6, vec![Some(4), Some(9), Some(13), Some(18)]);
+        assert_eq!(iac2, vec![Some(5)]);
+
+        let k8s_clean = "\
+apiVersion: v1
+kind: Pod
+spec:
+  hostIPC: false
+  containers:
+    - name: app
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+";
+        assert!(scanner
+            .scan_file(Path::new("k8s/clean.yaml"), k8s_clean)
+            .is_empty());
     }
 }

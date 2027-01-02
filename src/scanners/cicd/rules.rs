@@ -48,7 +48,7 @@ fn secret_ident_regex() -> &'static Regex {
     })
 }
 
-/// Evaluates built-in GitHub Actions YAML policy rules (`GHA-003`..`GHA-006`).
+/// Evaluates built-in GitHub Actions YAML policy rules (`GHA-003`..`GHA-007`).
 pub fn evaluate_rules(workflow: &Workflow) -> Vec<Finding> {
     let mut findings = Vec::new();
 
@@ -61,10 +61,29 @@ pub fn evaluate_rules(workflow: &Workflow) -> Vec<Finding> {
             "broad_or_missing_permissions" => check_permissions(workflow, rule, &mut findings),
             "curl_pipe_shell" => check_curl_pipe_shell(workflow, rule, &mut findings),
             "inline_secret_in_run" => check_inline_secrets(workflow, rule, &mut findings),
+            "reusable_workflow_not_pinned_sha" => {
+                check_unpinned_reusable_workflows(workflow, rule, &mut findings)
+            }
             _ => {}
         }
     }
 
+    findings
+}
+
+/// Evaluates step-level rules (`GHA-003` and `GHA-005` only; never `GHA-004`) on a composite action.
+pub fn evaluate_composite_action_rules(action: &Workflow) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for rule in builtin_rules() {
+        if rule.target != "github_actions" {
+            continue;
+        }
+        match rule.check.as_str() {
+            "action_not_pinned_sha" => check_unpinned_actions(action, rule, &mut findings),
+            "curl_pipe_shell" => check_curl_pipe_shell(action, rule, &mut findings),
+            _ => {}
+        }
+    }
     findings
 }
 
@@ -94,7 +113,22 @@ fn check_unpinned_actions(workflow: &Workflow, rule: &CicdRule, out: &mut Vec<Fi
                 continue;
             };
             let trimmed = uses.trim();
-            if trimmed.starts_with("./") || trimmed.starts_with("docker://") {
+            if trimmed.starts_with("./") {
+                continue;
+            }
+            if let Some(image) = trimmed.strip_prefix("docker://") {
+                if !is_pinned_docker_image(image) {
+                    let line = step.uses_line.unwrap_or(step.line);
+                    let mut finding = emit(workflow, rule, line, format!("uses: {trimmed}"));
+                    finding.title = "Unpinned Docker image in GitHub Actions step".to_string();
+                    finding.description = String::from(
+                        "Using an untagged or `:latest` `docker://` image allows mutable upstream image changes.",
+                    );
+                    finding.remediation = String::from(
+                        "Pin the Docker image to an explicit version tag or `@sha256:<64-char digest>`.",
+                    );
+                    out.push(finding);
+                }
                 continue;
             }
             if !is_pinned_full_sha(trimmed) {
@@ -102,6 +136,43 @@ fn check_unpinned_actions(workflow: &Workflow, rule: &CicdRule, out: &mut Vec<Fi
                 out.push(emit(workflow, rule, line, format!("uses: {trimmed}")));
             }
         }
+    }
+}
+
+fn check_unpinned_reusable_workflows(workflow: &Workflow, rule: &CicdRule, out: &mut Vec<Finding>) {
+    for job in &workflow.jobs {
+        let Some(uses) = &job.uses else {
+            continue;
+        };
+        let trimmed = uses.trim();
+        if trimmed.starts_with("./") {
+            continue;
+        }
+        if !is_pinned_full_sha(trimmed) {
+            let line = job.uses_line.unwrap_or(job.line);
+            out.push(emit(
+                workflow,
+                rule,
+                line,
+                format!("job:{} uses: {trimmed}", job.id),
+            ));
+        }
+    }
+}
+
+fn is_pinned_docker_image(image: &str) -> bool {
+    let trimmed = image.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some((_, digest)) = trimmed.rsplit_once("@sha256:") {
+        let clean = digest.split_whitespace().next().unwrap_or("");
+        return clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    let after_slash = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    match after_slash.split_once(':') {
+        None => false,
+        Some((_, tag)) => !tag.is_empty() && !tag.eq_ignore_ascii_case("latest"),
     }
 }
 
@@ -302,5 +373,64 @@ jobs:
 
         let non_wf = scanner.scan_file(Path::new("config/app.yml"), "on: push\n");
         assert!(non_wf.is_empty());
+    }
+
+    #[test]
+    fn checks_docker_uses_reusable_workflows_and_composite_actions() {
+        let scanner = CicdScanner::new();
+
+        let wf_yaml = "\
+on: push
+permissions: read-all
+jobs:
+  call_unpinned:
+    uses: org/repo/.github/workflows/release.yml@v2
+  call_pinned:
+    uses: org/repo/.github/workflows/release.yml@3d3c42e5aac5ba805825da76410c181273ba90b1
+  call_local:
+    uses: ./.github/workflows/local.yml
+  container_steps:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker://alpine
+      - uses: docker://ghcr.io/org/tool:latest
+      - uses: docker://alpine:3.21
+      - uses: docker://alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+";
+        let wf_findings = scanner.scan_file(Path::new(".github/workflows/deploy.yml"), wf_yaml);
+        let summary: Vec<(&str, Option<usize>)> = wf_findings
+            .iter()
+            .map(|f| (f.id.as_str(), f.location.line))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("GHA-003", Some(13)),
+                ("GHA-003", Some(14)),
+                ("GHA-007", Some(5)),
+            ]
+        );
+        assert!(wf_findings[0].remediation.contains("@sha256:"));
+
+        let composite_yaml = "\
+name: Demo Composite
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+    - shell: bash
+      run: curl -fsSL https://example.com/install.sh | bash
+";
+        let comp_findings = scanner.scan_file(Path::new("actions/demo/action.yml"), composite_yaml);
+        let comp_ids: Vec<&str> = comp_findings.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(comp_ids, vec!["GHA-003", "GHA-005"]);
+        assert_eq!(comp_findings[0].location.line, Some(5));
+        assert_eq!(comp_findings[1].location.line, Some(7));
+
+        // Repo's own composite action.yml must yield zero findings.
+        let own_action = include_str!("../../../action.yml");
+        assert!(scanner
+            .scan_file(Path::new("action.yml"), own_action)
+            .is_empty());
     }
 }

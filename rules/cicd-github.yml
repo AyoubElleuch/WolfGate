@@ -33,3 +33,12 @@
   remediation: "Pass secrets via step `env:` and reference them as `\"$VAR\"` without echoing."
   target: github_actions
   check: inline_secret_in_run
+
+- id: GHA-007
+  category: cicd
+  severity: high
+  title: Unpinned reusable GitHub Actions workflow
+  description: Calling a remote reusable workflow by mutable tag or branch allows supply-chain hijacking.
+  remediation: Pin the reusable workflow reference to a full 40-character commit SHA.
+  target: github_actions
+  check: reusable_workflow_not_pinned_sha

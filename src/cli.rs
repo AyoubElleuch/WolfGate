@@ -49,6 +49,11 @@ const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
     ("GHA-004", "high", "Missing or write-all workflow perms"),
     ("GHA-005", "medium", "Unverified curl/wget piped to shell"),
     ("GHA-006", "high", "Secret interpolated inline in run:"),
+    (
+        "GHA-007",
+        "high",
+        "Unpinned reusable GitHub Actions workflow",
+    ),
     ("GLCI-001", "medium", "Unpinned GitLab CI container image"),
     (
         "GLCI-002",

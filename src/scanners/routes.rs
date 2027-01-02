@@ -8,7 +8,7 @@ use crate::model::{compute_fingerprint, Finding, Location, Severity};
 use crate::scanners::project::ProjectContext;
 use regex::Regex;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const PUBLIC_SEGMENTS: &[&str] = &[
     "health",
@@ -346,6 +346,9 @@ impl RouteGuardScanner {
         route_path: &str,
         findings: &mut Vec<Finding>,
     ) {
+        if self.nextjs_middleware_guards_route(file_str, route_path) {
+            return;
+        }
         if lines
             .iter()
             .filter(|l| !is_comment_line(l, false))
@@ -401,6 +404,19 @@ impl RouteGuardScanner {
                 line.trim(),
             );
         }
+    }
+
+    fn nextjs_middleware_guards_route(&self, file_str: &str, route_path: &str) -> bool {
+        let Some(project) = self.project.as_deref() else {
+            return false;
+        };
+        let Some(mw_content) = find_nextjs_middleware(project, file_str) else {
+            return false;
+        };
+        if !middleware_has_concrete_auth(&mw_content) {
+            return false;
+        }
+        middleware_matches_route(&mw_content, route_path)
     }
 
     fn scan_rails_routes(&self, file_str: &str, lines: &[&str], findings: &mut Vec<Finding>) {
@@ -710,6 +726,290 @@ fn nextjs_route_path(file_str: &str) -> Option<String> {
     }
 }
 
+fn find_nextjs_middleware(project: &ProjectContext, file_str: &str) -> Option<String> {
+    let normalized = file_str.replace('\\', "/");
+    let segments: Vec<&str> = normalized.split('/').collect();
+    let app_idx = segments.iter().rposition(|&s| s == "app")?;
+    let prefix = &segments[..app_idx];
+
+    let mut candidates = Vec::new();
+    let base = prefix.join("/");
+    for name in ["middleware.ts", "middleware.js"] {
+        candidates.push(if base.is_empty() {
+            name.to_string()
+        } else {
+            format!("{base}/{name}")
+        });
+    }
+    if prefix.last() == Some(&"src") {
+        let parent = prefix[..prefix.len() - 1].join("/");
+        for name in ["middleware.ts", "middleware.js"] {
+            candidates.push(if parent.is_empty() {
+                name.to_string()
+            } else {
+                format!("{parent}/{name}")
+            });
+        }
+    }
+
+    for rel in candidates {
+        if let Some(content) = project.read(&rel) {
+            return Some(content);
+        }
+    }
+    None
+}
+
+fn strip_js_comments(src: &str, strip_strings: bool) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push(' ');
+            continue;
+        }
+        if b == b'"' || b == b'\'' || b == b'`' {
+            let quote = b;
+            out.push(quote as char);
+            i += 1;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if escaped {
+                    let ch = src[i..].chars().next().unwrap();
+                    if !strip_strings || ch == '\n' {
+                        out.push(ch);
+                    }
+                    i += ch.len_utf8();
+                    escaped = false;
+                    continue;
+                }
+                if c == b'\\' {
+                    escaped = true;
+                    if !strip_strings {
+                        out.push('\\');
+                    }
+                    i += 1;
+                    continue;
+                }
+                if c == quote {
+                    out.push(quote as char);
+                    i += 1;
+                    break;
+                }
+                let ch = src[i..].chars().next().unwrap();
+                if !strip_strings {
+                    out.push(ch);
+                } else if ch == '\n' {
+                    out.push('\n');
+                }
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn middleware_has_concrete_auth(mw_content: &str) -> bool {
+    static DIRECT_AUTH: OnceLock<Regex> = OnceLock::new();
+    static COOKIE_READ: OnceLock<Regex> = OnceLock::new();
+    static REDIRECT_OR_401: OnceLock<Regex> = OnceLock::new();
+
+    let code = strip_js_comments(mw_content, true);
+    let direct_auth = DIRECT_AUTH.get_or_init(|| {
+        Regex::new(
+            r"\b(?:getServerSession|getToken|jwtVerify|verifyJwt|verifyToken|verifySession|authMiddleware|clerkMiddleware|withAuth|createMiddlewareClient|createServerClient|updateSession|requireAuth|authenticate)\s*\(|\bauth(?:\s*\(\s*\))?\.protect\s*\(",
+        )
+        .expect("nextjs direct auth regex must be valid")
+    });
+    if direct_auth.is_match(&code) {
+        return true;
+    }
+
+    let reads_session_cookie = COOKIE_READ.get_or_init(|| {
+        Regex::new(r"\b(?:cookies|headers)\.get\s*\(").expect("cookie read regex must be valid")
+    });
+    let blocks_or_redirects = REDIRECT_OR_401.get_or_init(|| {
+        Regex::new(r"\b(?:NextResponse|Response)\.redirect\s*\(|\bstatus\s*:\s*40[13]\b")
+            .expect("redirect or 401/403 regex must be valid")
+    });
+    reads_session_cookie.is_match(&code) && blocks_or_redirects.is_match(&code)
+}
+
+fn middleware_matches_route(mw_content: &str, route_path: &str) -> bool {
+    static MATCHER_RE: OnceLock<Regex> = OnceLock::new();
+    let code = strip_js_comments(mw_content, false);
+    let matcher_re = MATCHER_RE
+        .get_or_init(|| Regex::new(r"\bmatcher\s*:").expect("matcher regex must be valid"));
+    let Some(m) = matcher_re.find(&code) else {
+        // Next.js middleware without config.matcher runs on all routes.
+        return true;
+    };
+
+    let rest = code[m.end()..].trim_start();
+    let patterns = extract_matcher_patterns(rest);
+    if patterns.is_empty() {
+        return false;
+    }
+    patterns
+        .iter()
+        .any(|pat| nextjs_matcher_covers_route(pat, route_path))
+}
+
+fn extract_matcher_patterns(rest: &str) -> Vec<String> {
+    let bytes = rest.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return Vec::new();
+    };
+    if first == b'"' || first == b'\'' {
+        return extract_js_string_literal(rest).into_iter().collect();
+    }
+    if first != b'[' {
+        return Vec::new();
+    }
+
+    // Extract string literals from the top-level `[...]` matcher array (including `{ source: "..." }`).
+    let mut out = Vec::new();
+    let mut i = 1;
+    let mut bracket_depth = 1usize;
+    let mut brace_depth = 0usize;
+    let mut expect_source_val = false;
+    while i < bytes.len() && bracket_depth > 0 {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            if let Some((val, end)) = extract_js_string_with_end(&rest[i..]) {
+                if brace_depth == 0 || expect_source_val {
+                    out.push(val);
+                    expect_source_val = false;
+                }
+                i += end;
+                continue;
+            }
+            break;
+        }
+        if brace_depth > 0 && b == b's' && rest[i..].starts_with("source") {
+            let after = &rest[i + 6..];
+            if after.trim_start().starts_with(':') {
+                expect_source_val = true;
+            }
+        }
+        match b {
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'{' => brace_depth += 1,
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                expect_source_val = false;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+fn extract_js_string_literal(s: &str) -> Option<String> {
+    extract_js_string_with_end(s).map(|(v, _)| v)
+}
+
+fn extract_js_string_with_end(s: &str) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    let quote = *bytes.first()?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let mut i = 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == quote {
+            return Some((s[1..i].to_string(), i + 1));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn nextjs_matcher_covers_route(pattern: &str, route_path: &str) -> bool {
+    if !pattern.starts_with('/') {
+        return false;
+    }
+    // Complex regex matchers stay unsuppressed.
+    if pattern.chars().any(|c| {
+        matches!(
+            c,
+            '(' | ')' | '[' | ']' | '?' | '+' | '^' | '$' | '|' | '\\'
+        )
+    }) {
+        return false;
+    }
+
+    let (base, is_prefix) = if let Some(stripped) = pattern.strip_suffix("/*") {
+        (stripped, true)
+    } else if let Some((head, tail)) = pattern.rsplit_once("/:") {
+        if let Some(param) = tail.strip_suffix('*') {
+            if !param.is_empty() && param.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                (head, true)
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    } else {
+        (pattern, false)
+    };
+
+    if base.contains('*') || base.contains(':') {
+        return false;
+    }
+
+    let norm_route = route_path.trim_end_matches('/');
+    let norm_route = if norm_route.is_empty() {
+        "/"
+    } else {
+        norm_route
+    };
+    let norm_base = base.trim_end_matches('/');
+
+    if is_prefix {
+        if norm_base.is_empty() {
+            return true;
+        }
+        norm_route == norm_base
+            || norm_route
+                .strip_prefix(norm_base)
+                .is_some_and(|rest| rest.starts_with('/'))
+    } else {
+        let exact = if norm_base.is_empty() { "/" } else { norm_base };
+        norm_route == exact
+    }
+}
+
 fn is_php_comment(line: &str) -> bool {
     is_comment_line(line, false) || line.trim_start().starts_with('#')
 }
@@ -838,5 +1138,117 @@ Route::middleware(['auth:sanctum'])->group(function () {
             &mut laravel_grouped_findings,
         );
         assert!(laravel_grouped_findings.is_empty());
+    }
+
+    #[test]
+    fn nextjs_middleware_aware_auth_004_checks_segment_boundaries_and_fallbacks() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("wolfgate_nextjs_mw_{}_{nanos}", std::process::id()));
+        let route_src = "export async function POST() { return Response.json({ ok: true }); }\n";
+
+        // 1. Auth middleware with prefix matcher `/admin/:path*`: guards `/admin` and `/admin/users`,
+        //    but NOT `/administrator` (segment boundary check).
+        fs::create_dir_all(dir.join("app/admin")).expect("create admin dir");
+        fs::create_dir_all(dir.join("app/administrator")).expect("create administrator dir");
+        fs::write(
+            dir.join("middleware.ts"),
+            "export async function middleware(req) { const t = await getToken({ req }); if (!t) return NextResponse.redirect('/login'); }\nexport const config = { matcher: ['/admin/:path*'] };\n",
+        )
+        .expect("write mw");
+        fs::write(dir.join("app/admin/route.ts"), route_src).expect("write admin route");
+        fs::write(dir.join("app/administrator/route.ts"), route_src)
+            .expect("write administrator route");
+
+        let ctx = ProjectContext::for_working_tree(&dir).map(Arc::new);
+        let scanner = RouteGuardScanner::new().with_project_context(ctx);
+        let mut admin_findings = Vec::new();
+        scanner.scan_file(
+            Path::new("app/admin/route.ts"),
+            "app/admin/route.ts",
+            route_src,
+            &mut admin_findings,
+        );
+        assert!(admin_findings.is_empty());
+
+        let mut sibling_findings = Vec::new();
+        scanner.scan_file(
+            Path::new("app/administrator/route.ts"),
+            "app/administrator/route.ts",
+            route_src,
+            &mut sibling_findings,
+        );
+        assert_eq!(sibling_findings.len(), 1);
+        assert_eq!(sibling_findings[0].id, "AUTH-004");
+
+        // 2. Single-file fallback (no ProjectContext) stays flagged.
+        let single_scanner = RouteGuardScanner::new();
+        let mut single_findings = Vec::new();
+        single_scanner.scan_file(
+            Path::new("app/admin/route.ts"),
+            "app/admin/route.ts",
+            route_src,
+            &mut single_findings,
+        );
+        assert_eq!(single_findings.len(), 1);
+
+        // 3. No matcher = guards all routes.
+        fs::write(
+            dir.join("middleware.ts"),
+            "export function middleware(req) { const s = req.cookies.get('sid'); if (!s) return NextResponse.redirect('/login'); }\n",
+        )
+        .expect("write global mw");
+        let global_scanner = RouteGuardScanner::new()
+            .with_project_context(ProjectContext::for_working_tree(&dir).map(Arc::new));
+        let mut global_findings = Vec::new();
+        global_scanner.scan_file(
+            Path::new("app/administrator/route.ts"),
+            "app/administrator/route.ts",
+            route_src,
+            &mut global_findings,
+        );
+        assert!(global_findings.is_empty());
+
+        // 4. Complex regex matcher stays unsuppressed.
+        fs::write(
+            dir.join("middleware.ts"),
+            "export async function middleware(req) { await getServerSession(); }\nexport const config = { matcher: ['/((?!_next/static|favicon.ico).*)'] };\n",
+        )
+        .expect("write regex mw");
+        let regex_scanner = RouteGuardScanner::new()
+            .with_project_context(ProjectContext::for_working_tree(&dir).map(Arc::new));
+        let mut regex_findings = Vec::new();
+        regex_scanner.scan_file(
+            Path::new("app/admin/route.ts"),
+            "app/admin/route.ts",
+            route_src,
+            &mut regex_findings,
+        );
+        assert_eq!(regex_findings.len(), 1);
+
+        // 5. Middleware with only commented/string auth never suppresses.
+        fs::write(
+            dir.join("middleware.ts"),
+            "// getServerSession()\nexport function middleware() { const note = 'jwtVerify()'; return NextResponse.next(); }\n",
+        )
+        .expect("write no-auth mw");
+        let noauth_scanner = RouteGuardScanner::new()
+            .with_project_context(ProjectContext::for_working_tree(&dir).map(Arc::new));
+        let mut noauth_findings = Vec::new();
+        noauth_scanner.scan_file(
+            Path::new("app/admin/route.ts"),
+            "app/admin/route.ts",
+            route_src,
+            &mut noauth_findings,
+        );
+        assert_eq!(noauth_findings.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

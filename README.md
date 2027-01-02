@@ -103,7 +103,7 @@ Run a local security audit of this repository using WolfGate and verify every fi
 | **Docker & IaC** | `DOC-001`..`004`, `IAC-001`..`004` | Root `USER`, `:latest` base images, `ADD` URLs, committed `.env` files, Compose `privileged`/`docker.sock`, Kubernetes `runAsUser: 0`/wildcard RBAC, Terraform public S3, unencrypted storage, and `0.0.0.0/0` SSH/RDP/DB ingress |
 | **Dependencies & Supply Chain** | `OSV-*`, `PKG-001`..`002` | Offline OSV CVE checks across 12 lockfiles (`Cargo.lock`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `requirements.txt`, `poetry.lock`, `uv.lock`, `go.sum`, `Gemfile.lock`, `composer.lock`, `gradle.lockfile`, `packages.lock.json`) plus malicious install scripts and `pip` extra-index risks |
 
-> **Known limitation (`AUTH-004`):** Route checks inspect each route file locally and do not yet trace external Next.js `middleware.ts` guards. Add `// wolfgate:ignore AUTH-004` when auth is enforced externally.
+> **Known limitation (`AUTH-004`):** Next.js `middleware.{ts,js}` guards with static or simple prefix `config.matcher` patterns are traced automatically during directory scans; complex regex matchers and single-file scans still require local checks or `// wolfgate:ignore AUTH-004`.
 
 ---
 

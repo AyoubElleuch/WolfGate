@@ -59,6 +59,7 @@ pub struct Step {
     pub uses_line: Option<usize>,
     pub run: Option<String>,
     pub run_line: Option<usize>,
+    pub script_line: Option<usize>,
     pub with: BTreeMap<String, String>,
     pub env: BTreeMap<String, String>,
 }
@@ -295,11 +296,16 @@ fn parse_steps(job_map: &Mapping, lines: &[&str], job_start: usize) -> (Vec<Step
             .as_ref()
             .and_then(|_| find_key_line(lines, "run", step_line.saturating_sub(1)));
         let with = parse_string_map(step_map, "with");
+        let script_line = with
+            .contains_key("script")
+            .then(|| find_key_line(lines, "script", step_line.saturating_sub(1)))
+            .flatten();
         let env = parse_string_map(step_map, "env");
 
         cursor = step_line
             .max(uses_line.unwrap_or(step_line))
-            .max(run_line.unwrap_or(step_line));
+            .max(run_line.unwrap_or(step_line))
+            .max(script_line.unwrap_or(step_line));
 
         steps.push(Step {
             name,
@@ -309,6 +315,7 @@ fn parse_steps(job_map: &Mapping, lines: &[&str], job_start: usize) -> (Vec<Step
             uses_line,
             run,
             run_line,
+            script_line,
             with,
             env,
         });

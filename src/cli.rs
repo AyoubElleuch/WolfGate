@@ -54,6 +54,7 @@ const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
         "high",
         "Unpinned reusable GitHub Actions workflow",
     ),
+    ("GHA-008", "critical", "workflow_run attack path"),
     ("GLCI-001", "medium", "Unpinned GitLab CI container image"),
     (
         "GLCI-002",

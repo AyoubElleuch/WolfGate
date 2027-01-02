@@ -17,8 +17,8 @@
 - id: DB-004
   category: db
   severity: critical
-  title: String-interpolated SQL query
-  description: Building SQL statements with string interpolation or template literals risks SQL injection.
+  title: String-built or interpolated SQL query
+  description: Building SQL statements via string interpolation, concatenation, or formatting risks SQL injection.
   remediation: Use parameterized queries or prepared statements with bound parameters.
   # Pattern layout: three string forms joined by "|": backtick template, f-string, Rust format!.
   # Each form matches an interpolation (${..} or {..}) only inside a real SQL statement:

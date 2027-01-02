@@ -149,6 +149,41 @@ impl FileFlow {
         self.classify_command_sink(lines, line_idx, open_paren_col, false, false)
     }
 
+    /// Classifies a specific 0-based positional argument of a call, returning `Unknown` if missing.
+    pub fn classify_call_arg(
+        &self,
+        lines: &[String],
+        line_idx: usize,
+        open_paren_col: usize,
+        arg_index: usize,
+    ) -> FlowKind {
+        let Some((arg_body, _, _)) =
+            extract_balanced_parens(lines, line_idx, open_paren_col, &self.ext)
+        else {
+            return FlowKind::Unknown;
+        };
+        let args = collect_positional_args(&arg_body, &self.ext);
+        let Some(arg) = args.get(arg_index) else {
+            return FlowKind::Unknown;
+        };
+        let scope = self.scope_at(line_idx, open_paren_col);
+        self.classify_inner(arg, scope, (line_idx, open_paren_col), 0, 0)
+    }
+
+    /// Returns the raw text of a specific 0-based positional argument of a call, if present.
+    pub fn call_arg_text(
+        &self,
+        lines: &[String],
+        line_idx: usize,
+        open_paren_col: usize,
+        arg_index: usize,
+    ) -> Option<String> {
+        let (arg_body, _, _) = extract_balanced_parens(lines, line_idx, open_paren_col, &self.ext)?;
+        collect_positional_args(&arg_body, &self.ext)
+            .into_iter()
+            .nth(arg_index)
+    }
+
     fn scope_at(&self, line_idx: usize, col: usize) -> usize {
         if let Some((_, _, _, sid)) = self
             .inline_scopes

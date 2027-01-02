@@ -26,6 +26,7 @@ pub enum WorkflowNode {
     Action {
         uses: String,
         untrusted_checkout: bool,
+        untrusted_workflow_run_checkout: bool,
         line: usize,
     },
     SecretRef {
@@ -106,9 +107,24 @@ impl WorkflowGraph {
                     let action_idx = graph.add_node(WorkflowNode::Action {
                         uses: uses.clone(),
                         untrusted_checkout: is_untrusted_pr_checkout(step, uses),
+                        untrusted_workflow_run_checkout: is_untrusted_workflow_run_checkout(
+                            step, uses,
+                        ),
                         line: step.uses_line.unwrap_or(step.line),
                     });
                     graph.add_edge(step_idx, action_idx, WorkflowEdge::UsesAction);
+                }
+
+                if let Some(run) = &step.run {
+                    if is_untrusted_workflow_run_git_checkout(run) {
+                        let action_idx = graph.add_node(WorkflowNode::Action {
+                            uses: "git checkout (workflow_run head)".to_string(),
+                            untrusted_checkout: false,
+                            untrusted_workflow_run_checkout: true,
+                            line: step.run_line.unwrap_or(step.line),
+                        });
+                        graph.add_edge(step_idx, action_idx, WorkflowEdge::UsesAction);
+                    }
                 }
 
                 for secret_name in extract_secret_refs(step) {
@@ -128,7 +144,7 @@ impl WorkflowGraph {
     }
 }
 
-/// Analyzes `workflow` for dangerous multi-hop attack paths (`GHA-001`).
+/// Analyzes `workflow` for dangerous multi-hop attack paths (`GHA-001` and `GHA-008`).
 pub fn analyze_attack_paths(workflow: &Workflow) -> Vec<Finding> {
     let wf_graph = WorkflowGraph::from_workflow(workflow);
     let mut findings = Vec::new();
@@ -137,7 +153,9 @@ pub fn analyze_attack_paths(workflow: &Workflow) -> Vec<Finding> {
         let WorkflowNode::Trigger { event, .. } = &wf_graph.graph[trig_idx] else {
             continue;
         };
-        if !event.eq_ignore_ascii_case("pull_request_target") {
+        let is_pr_target = event.eq_ignore_ascii_case("pull_request_target");
+        let is_workflow_run = event.eq_ignore_ascii_case("workflow_run");
+        if !is_pr_target && !is_workflow_run {
             continue;
         }
 
@@ -181,9 +199,12 @@ pub fn analyze_attack_paths(workflow: &Workflow) -> Vec<Finding> {
                             match &wf_graph.graph[step_edge.target()] {
                                 WorkflowNode::Action {
                                     uses,
-                                    untrusted_checkout: true,
+                                    untrusted_checkout: pr_untrusted,
+                                    untrusted_workflow_run_checkout: wf_run_untrusted,
                                     line,
-                                } => {
+                                } if (is_pr_target && *pr_untrusted)
+                                    || (is_workflow_run && *wf_run_untrusted) =>
+                                {
                                     untrusted_checkout = Some((uses.clone(), *line));
                                 }
                                 WorkflowNode::SecretRef { name, .. }
@@ -214,24 +235,38 @@ pub fn analyze_attack_paths(workflow: &Workflow) -> Vec<Finding> {
                     risk_parts.push(format!("secrets({})", secret_names.join(", ")));
                 }
 
+                let (rule_id, trigger_label, title, description, remediation) = if is_pr_target {
+                    (
+                        "GHA-001",
+                        "pull_request_target",
+                        "Dangerous pull_request_target attack path",
+                        "Workflow triggers on `pull_request_target`, checks out untrusted PR head code, and exposes write permissions or secrets.",
+                        "Use `pull_request` instead, or never checkout PR head code with write permissions or secrets.",
+                    )
+                } else {
+                    (
+                        "GHA-008",
+                        "workflow_run",
+                        "Dangerous workflow_run attack path",
+                        "Workflow triggers on `workflow_run`, checks out untrusted triggering workflow head code, and exposes write permissions or secrets.",
+                        "Do not checkout `github.event.workflow_run.head_sha`/`head_branch` in a privileged `workflow_run` job, or restrict permissions to read-only without secrets.",
+                    )
+                };
+
                 let evidence = format!(
-                    "pull_request_target -> job:{job_id} -> {checkout_action} + {}",
+                    "{trigger_label} -> job:{job_id} -> {checkout_action} + {}",
                     risk_parts.join(" + ")
                 );
-                let fingerprint = compute_fingerprint("GHA-001", &workflow.file, &evidence);
+                let fingerprint = compute_fingerprint(rule_id, &workflow.file, &evidence);
 
                 findings.push(Finding {
-                    id: "GHA-001".to_string(),
+                    id: rule_id.to_string(),
                     fingerprint,
                     category: "cicd".to_string(),
                     severity: Severity::Critical,
-                    title: "Dangerous pull_request_target attack path".to_string(),
-                    description: String::from(
-                        "Workflow triggers on `pull_request_target`, checks out untrusted PR head code, and exposes write permissions or secrets.",
-                    ),
-                    remediation: String::from(
-                        "Use `pull_request` instead, or never checkout PR head code with write permissions or secrets.",
-                    ),
+                    title: title.to_string(),
+                    description: description.to_string(),
+                    remediation: remediation.to_string(),
                     evidence,
                     location: Location {
                         file: workflow.file.clone(),
@@ -281,6 +316,30 @@ fn is_untrusted_pr_checkout(step: &Step, uses: &str) -> bool {
     lower_ref.contains("github.event.pull_request.head")
         || lower_ref.contains("github.head_ref")
         || lower_ref.contains("refs/pull/")
+}
+
+fn is_untrusted_workflow_run_checkout(step: &Step, uses: &str) -> bool {
+    let lower_uses = uses.to_ascii_lowercase();
+    if !lower_uses.starts_with("actions/checkout@") {
+        return false;
+    }
+    let Some(ref_val) = step.with.get("ref") else {
+        return false;
+    };
+    let lower_ref = ref_val.to_ascii_lowercase();
+    lower_ref.contains("github.event.workflow_run.head_sha")
+        || lower_ref.contains("github.event.workflow_run.head_branch")
+}
+
+fn is_untrusted_workflow_run_git_checkout(run: &str) -> bool {
+    static GIT_CHECKOUT_RE: OnceLock<Regex> = OnceLock::new();
+    let re = GIT_CHECKOUT_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\bgit\s+checkout\b[^\n]*\$\{\{[^}]*\bgithub\.event\.workflow_run\.head_(?:sha|branch)\b",
+        )
+        .expect("workflow_run git checkout regex valid")
+    });
+    re.is_match(run)
 }
 
 fn expr_block_regex() -> &'static Regex {
@@ -415,5 +474,61 @@ jobs:
         let wf_base =
             parse_workflow(".github/workflows/label.yml", base_checkout).expect("parse workflow");
         assert!(analyze_attack_paths(&wf_base).is_empty());
+    }
+
+    #[test]
+    fn detects_gha_008_workflow_run_attack_paths_and_ignores_safe_base_checkout() {
+        let action_checkout = "\
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+permissions:
+  contents: write
+jobs:
+  process:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - run: npm test
+";
+        let wf1 = parse_workflow(".github/workflows/post.yml", action_checkout).expect("parse");
+        let f1 = analyze_attack_paths(&wf1);
+        assert_eq!(f1.len(), 1);
+        assert_eq!(f1[0].id, "GHA-008");
+        assert_eq!(f1[0].severity, Severity::Critical);
+        assert_eq!(f1[0].location.line, Some(11));
+
+        let git_checkout = "\
+on: workflow_run
+permissions: read-all
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - run: git checkout ${{ github.event.workflow_run.head_branch }}
+        env:
+          TOKEN: ${{ secrets.PUBLISH_TOKEN }}
+";
+        let wf2 = parse_workflow(".github/workflows/pub.yml", git_checkout).expect("parse");
+        let f2 = analyze_attack_paths(&wf2);
+        assert_eq!(f2.len(), 1);
+        assert_eq!(f2[0].id, "GHA-008");
+        assert!(f2[0].evidence.contains("PUBLISH_TOKEN"));
+
+        let safe_wf_run = "\
+on: workflow_run
+permissions: read-all
+jobs:
+  summary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: echo safe
+";
+        let wf3 = parse_workflow(".github/workflows/safe.yml", safe_wf_run).expect("parse");
+        assert!(analyze_attack_paths(&wf3).is_empty());
     }
 }

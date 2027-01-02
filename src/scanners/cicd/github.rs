@@ -42,6 +42,8 @@ pub struct Job {
     pub id: String,
     pub line: usize,
     pub runs_on: Option<String>,
+    pub uses: Option<String>,
+    pub uses_line: Option<usize>,
     pub permissions: Option<Permissions>,
     pub env: BTreeMap<String, String>,
     pub steps: Vec<Step>,
@@ -57,6 +59,7 @@ pub struct Step {
     pub uses_line: Option<usize>,
     pub run: Option<String>,
     pub run_line: Option<usize>,
+    pub script_line: Option<usize>,
     pub with: BTreeMap<String, String>,
     pub env: BTreeMap<String, String>,
 }
@@ -84,6 +87,48 @@ pub fn parse_workflow(file: &str, content: &str) -> Result<Workflow, String> {
         env,
         jobs,
     })
+}
+
+/// Parses a composite GitHub Action (`action.yml`/`action.yaml` with `runs.using: composite`)
+/// into a single-job [`Workflow`] with step line numbers.
+///
+/// Returns `Ok(None)` when the file is not a composite action (for example, a Node or Docker action).
+pub fn parse_composite_action(file: &str, content: &str) -> Result<Option<Workflow>, String> {
+    let doc: Value = serde_yaml::from_str(content)
+        .map_err(|err| format!("failed to parse action {file}: {err}"))?;
+    let Some(root) = doc.as_mapping() else {
+        return Ok(None);
+    };
+    let Some(Value::Mapping(runs_map)) = find_key(root, "runs") else {
+        return Ok(None);
+    };
+    let is_composite =
+        get_str(runs_map, "using").is_some_and(|u| u.trim().eq_ignore_ascii_case("composite"));
+    if !is_composite {
+        return Ok(None);
+    }
+
+    let lines: Vec<&str> = content.lines().collect();
+    let runs_line = find_key_line(&lines, "runs", 0).unwrap_or(1);
+    let (steps, _) = parse_steps(runs_map, &lines, runs_line.saturating_sub(1));
+
+    Ok(Some(Workflow {
+        file: file.replace('\\', "/"),
+        name: get_str(root, "name"),
+        triggers: Vec::new(),
+        permissions: None,
+        env: BTreeMap::new(),
+        jobs: vec![Job {
+            id: "composite".to_string(),
+            line: runs_line,
+            runs_on: None,
+            uses: None,
+            uses_line: None,
+            permissions: None,
+            env: BTreeMap::new(),
+            steps,
+        }],
+    }))
 }
 
 fn find_key<'a>(map: &'a Mapping, key: &str) -> Option<&'a Value> {
@@ -201,15 +246,21 @@ fn parse_jobs(root: &Mapping, lines: &[&str]) -> Vec<Job> {
         cursor = job_line;
 
         let runs_on = get_str(job_map, "runs-on");
+        let uses = get_str(job_map, "uses");
+        let uses_line = uses
+            .as_ref()
+            .and_then(|_| find_key_line(lines, "uses", job_line.saturating_sub(1)));
         let permissions = parse_permissions(job_map, lines, job_line.saturating_sub(1));
         let env = parse_string_map(job_map, "env");
         let (steps, next_cursor) = parse_steps(job_map, lines, job_line.saturating_sub(1));
-        cursor = cursor.max(next_cursor);
+        cursor = cursor.max(uses_line.unwrap_or(job_line)).max(next_cursor);
 
         jobs.push(Job {
             id: job_id,
             line: job_line,
             runs_on,
+            uses,
+            uses_line,
             permissions,
             env,
             steps,
@@ -245,11 +296,16 @@ fn parse_steps(job_map: &Mapping, lines: &[&str], job_start: usize) -> (Vec<Step
             .as_ref()
             .and_then(|_| find_key_line(lines, "run", step_line.saturating_sub(1)));
         let with = parse_string_map(step_map, "with");
+        let script_line = with
+            .contains_key("script")
+            .then(|| find_key_line(lines, "script", step_line.saturating_sub(1)))
+            .flatten();
         let env = parse_string_map(step_map, "env");
 
         cursor = step_line
             .max(uses_line.unwrap_or(step_line))
-            .max(run_line.unwrap_or(step_line));
+            .max(run_line.unwrap_or(step_line))
+            .max(script_line.unwrap_or(step_line));
 
         steps.push(Step {
             name,
@@ -259,6 +315,7 @@ fn parse_steps(job_map: &Mapping, lines: &[&str], job_start: usize) -> (Vec<Step
             uses_line,
             run,
             run_line,
+            script_line,
             with,
             env,
         });

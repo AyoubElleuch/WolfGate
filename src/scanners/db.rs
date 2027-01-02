@@ -46,6 +46,12 @@ pub struct DbScanner {
     create_table_regex: Regex,
     enable_rls_regex: Regex,
     multiline_grant_all_regex: Regex,
+    sql_clause_regex: Regex,
+    py_percent_verb_regex: Regex,
+    go_sprintf_regex: Regex,
+    go_fmt_verb_regex: Regex,
+    php_var_regex: Regex,
+    ruby_interp_regex: Regex,
 }
 
 impl Default for DbScanner {
@@ -90,6 +96,23 @@ impl DbScanner {
         let multiline_grant_all_regex =
             Regex::new(r"(?i)\bGRANT\s+ALL(?:\s+PRIVILEGES)?[ \t]*\r?\n\s*ON\b")
                 .expect("multiline grant all regex must be valid");
+        let sql_clause_regex = Regex::new(
+            r"(?i)(?:\bSELECT\b.*\bFROM\b|\bINSERT\s+INTO\b|\bUPDATE\b.*\bSET\b|\bDELETE\s+FROM\b)",
+        )
+        .expect("sql clause regex must be valid");
+        let py_percent_verb_regex = Regex::new(
+            r"%(?:\([^)]+\))?[#0\- +]*(?:\d+|\*)?(?:\.(?:\d+|\*))?[hlL]?[diouxXeEfFgGcrsa]",
+        )
+        .expect("python percent format regex must be valid");
+        let go_sprintf_regex =
+            Regex::new(r"\bfmt\.Sprintf\s*\(").expect("go sprintf regex must be valid");
+        let go_fmt_verb_regex =
+            Regex::new(r"%[#0\- +]*(?:\d+|\*)?(?:\.(?:\d+|\*))?[vTtbcdoqxXUeEfFgGsp]")
+                .expect("go fmt verb regex must be valid");
+        let php_var_regex = Regex::new(r"(?:^|[^\\])\{?\$[A-Za-z_][A-Za-z0-9_]*")
+            .expect("php var interpolation regex must be valid");
+        let ruby_interp_regex =
+            Regex::new(r"(?:^|[^\\])#\{[^}]+\}").expect("ruby interpolation regex must be valid");
 
         Self {
             rules,
@@ -97,6 +120,12 @@ impl DbScanner {
             create_table_regex,
             enable_rls_regex,
             multiline_grant_all_regex,
+            sql_clause_regex,
+            py_percent_verb_regex,
+            go_sprintf_regex,
+            go_fmt_verb_regex,
+            php_var_regex,
+            ruby_interp_regex,
         }
     }
 }
@@ -112,13 +141,23 @@ impl Scanner for DbScanner {
             return Vec::new();
         }
 
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+
         let mut findings = Vec::new();
 
         for (idx, line) in content.lines().enumerate() {
             let line_num = idx + 1;
+            let mut matched_db_004 = false;
 
             for rule in &self.rules {
                 for m in rule.regex.find_iter(line) {
+                    if rule.id == "DB-004" {
+                        matched_db_004 = true;
+                    }
                     let evidence = sanitize_evidence(m.as_str());
                     let masked_line = line.replace(m.as_str(), &evidence);
                     let fingerprint = compute_fingerprint(&rule.id, &file_str, &masked_line);
@@ -136,6 +175,34 @@ impl Scanner for DbScanner {
                             file: file_str.clone(),
                             line: Some(line_num),
                             column: Some(m.start() + 1),
+                        },
+                    });
+                }
+            }
+
+            if !matched_db_004 {
+                if let Some((col, matched)) = self.detect_string_built_sqli(line, &ext) {
+                    let evidence = sanitize_evidence(&matched);
+                    let masked_line = line.replace(&matched, &evidence);
+                    let fingerprint = compute_fingerprint("DB-004", &file_str, &masked_line);
+
+                    findings.push(Finding {
+                        id: "DB-004".to_string(),
+                        fingerprint,
+                        category: "db".to_string(),
+                        severity: Severity::Critical,
+                        title: "String-built or interpolated SQL query".to_string(),
+                        description: String::from(
+                            "Building SQL statements via string interpolation, concatenation, or formatting risks SQL injection.",
+                        ),
+                        remediation: String::from(
+                            "Use parameterized queries or prepared statements with bound parameters.",
+                        ),
+                        evidence,
+                        location: Location {
+                            file: file_str.clone(),
+                            line: Some(line_num),
+                            column: Some(col + 1),
                         },
                     });
                 }
@@ -204,6 +271,138 @@ impl Scanner for DbScanner {
 }
 
 impl DbScanner {
+    fn detect_string_built_sqli(&self, line: &str, ext: &str) -> Option<(usize, String)> {
+        if !self.sql_clause_regex.is_match(line) {
+            return None;
+        }
+        let trimmed = line.trim_start();
+        let is_c_comment =
+            trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with("* ");
+        match ext {
+            "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "java" | "cs" if !is_c_comment => {
+                self.detect_plus_concat_sqli(line, !matches!(ext, "java" | "cs"))
+            }
+            "py" if !trimmed.starts_with('#') => self.detect_python_format_sqli(line),
+            "go" if !is_c_comment => self.detect_go_sprintf_sqli(line),
+            "php" if !is_c_comment && !trimmed.starts_with('#') => {
+                self.detect_double_quoted_interp_sqli(line, true, &self.php_var_regex)
+            }
+            "rb" if !trimmed.starts_with('#') => {
+                self.detect_double_quoted_interp_sqli(line, false, &self.ruby_interp_regex)
+            }
+            _ => None,
+        }
+    }
+
+    fn detect_plus_concat_sqli(&self, line: &str, allow_single: bool) -> Option<(usize, String)> {
+        let (code, literals) = extract_code_literals(line, allow_single, true, false);
+        if literals.is_empty() {
+            return None;
+        }
+        let bytes = code.as_bytes();
+        let mut group_start = 0;
+        while group_start < literals.len() {
+            let mut group_end = group_start + 1;
+            while group_end < literals.len() {
+                let gap = &code[literals[group_end - 1].1..literals[group_end].0];
+                if gap_splits_expression(gap) {
+                    break;
+                }
+                group_end += 1;
+            }
+            let group = &literals[group_start..group_end];
+            let joined: String = group
+                .iter()
+                .map(|&(s, e)| &code[s + 1..e - 1])
+                .collect::<Vec<_>>()
+                .join(" ");
+            if self.sql_clause_regex.is_match(&joined)
+                && group
+                    .iter()
+                    .any(|&(s, e)| has_dynamic_plus_adjacent(bytes, s, e))
+            {
+                let start = group[0].0;
+                return Some((start, code[start..].trim_end().to_string()));
+            }
+            group_start = group_end;
+        }
+        None
+    }
+
+    fn detect_python_format_sqli(&self, line: &str) -> Option<(usize, String)> {
+        let (code, literals) = extract_code_literals(line, true, false, true);
+        for (start, end) in literals {
+            let inner = &code[start + 1..end - 1];
+            if !self.sql_clause_regex.is_match(inner) {
+                continue;
+            }
+            let rest = code[end..].trim_start();
+            if let Some(after_pct) = rest.strip_prefix('%') {
+                if !after_pct.starts_with('=')
+                    && !after_pct.trim_start().is_empty()
+                    && self
+                        .py_percent_verb_regex
+                        .is_match(&inner.replace("%%", ""))
+                {
+                    return Some((start, code[start..].trim_end().to_string()));
+                }
+            }
+            if let Some(after_dot) = rest.strip_prefix('.') {
+                if after_dot
+                    .trim_start()
+                    .strip_prefix("format")
+                    .is_some_and(|s| s.trim_start().starts_with('('))
+                    && inner.contains('{')
+                    && inner.contains('}')
+                {
+                    return Some((start, code[start..].trim_end().to_string()));
+                }
+            }
+        }
+        None
+    }
+
+    fn detect_go_sprintf_sqli(&self, line: &str) -> Option<(usize, String)> {
+        let (code, _) = extract_code_literals(line, false, true, false);
+        for m in self.go_sprintf_regex.find_iter(code) {
+            let after_paren = &code[m.end()..];
+            let arg_start = m.end() + (after_paren.len() - after_paren.trim_start().len());
+            let Some(&quote) = code.as_bytes().get(arg_start) else {
+                continue;
+            };
+            if quote != b'"' && quote != b'`' {
+                continue;
+            }
+            let Some(end) = find_closing_quote(code.as_bytes(), arg_start, quote == b'`') else {
+                continue;
+            };
+            let inner = &code[arg_start + 1..end - 1];
+            if self.sql_clause_regex.is_match(inner)
+                && self.go_fmt_verb_regex.is_match(&inner.replace("%%", ""))
+                && code[end..].trim_start().starts_with(',')
+            {
+                return Some((m.start(), code[m.start()..].trim_end().to_string()));
+            }
+        }
+        None
+    }
+
+    fn detect_double_quoted_interp_sqli(
+        &self,
+        line: &str,
+        slash_slash: bool,
+        interp_regex: &Regex,
+    ) -> Option<(usize, String)> {
+        let (code, literals) = extract_code_literals(line, false, slash_slash, true);
+        for (start, end) in literals {
+            let inner = &code[start + 1..end - 1];
+            if self.sql_clause_regex.is_match(inner) && interp_regex.is_match(inner) {
+                return Some((start, code[start..end].to_string()));
+            }
+        }
+        None
+    }
+
     fn scan_sql_migrations(
         &self,
         path: &Path,
@@ -385,19 +584,128 @@ fn is_scannable_file(path: &Path, normalized_path: &str) -> bool {
 }
 
 fn sanitize_evidence(matched: &str) -> String {
-    let lower = matched.to_ascii_lowercase();
-    if lower.contains("password") {
-        if let Some(idx) = matched.find(['=', ':']) {
-            let (prefix, rest) = matched.split_at(idx);
-            let sep = &rest[..1];
-            return if sep == ":" {
-                format!("{prefix}: ****")
-            } else {
-                format!("{prefix}=****")
-            };
+    let base = if matched.contains("://") {
+        mask_uri_credentials(matched)
+    } else {
+        matched.to_string()
+    };
+    let lower = base.to_ascii_lowercase();
+    for key in ["password", "passwd", "secret", "token", "api_key", "apikey"] {
+        if let Some(key_pos) = lower.find(key) {
+            if let Some(rel_idx) = base[key_pos..].find(['=', ':']) {
+                let idx = key_pos + rel_idx;
+                let (prefix, rest) = base.split_at(idx);
+                let sep = &rest[..1];
+                return if sep == ":" {
+                    format!("{prefix}: ****")
+                } else {
+                    format!("{prefix}=****")
+                };
+            }
         }
     }
-    matched.trim().to_string()
+    base.trim().to_string()
+}
+
+fn find_closing_quote(bytes: &[u8], start: usize, raw_backtick: bool) -> Option<usize> {
+    let quote = *bytes.get(start)?;
+    let mut i = start + 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+        } else if !raw_backtick && b == b'\\' {
+            escaped = true;
+        } else if b == quote {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_code_literals(
+    line: &str,
+    include_single: bool,
+    slash_slash: bool,
+    hash: bool,
+) -> (&str, Vec<(usize, usize)>) {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' || b == b'`' {
+            let Some(end) = find_closing_quote(bytes, i, b == b'`') else {
+                break;
+            };
+            if b == b'"' || (b == b'\'' && include_single) {
+                out.push((i, end));
+            }
+            i = end;
+            continue;
+        }
+        if (slash_slash && b == b'/' && bytes.get(i + 1) == Some(&b'/')) || (hash && b == b'#') {
+            return (&line[..i], out);
+        }
+        i += 1;
+    }
+    (line, out)
+}
+
+fn gap_splits_expression(gap: &str) -> bool {
+    let mut depth: usize = 0;
+    for b in gap.bytes() {
+        match b {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b';' => return true,
+            b',' if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn has_dynamic_plus_adjacent(bytes: &[u8], start: usize, end: usize) -> bool {
+    let mut r = end;
+    while r < bytes.len() && bytes[r].is_ascii_whitespace() {
+        r += 1;
+    }
+    if bytes.get(r) == Some(&b'+') && bytes.get(r + 1) != Some(&b'+') {
+        r += 1;
+        while r < bytes.len() && bytes[r].is_ascii_whitespace() {
+            r += 1;
+        }
+        if let Some(&first) = bytes.get(r) {
+            if !matches!(first, b'"' | b'\'' | b'`' | b';' | b')' | b',' | b'}')
+                && !first.is_ascii_digit()
+            {
+                return true;
+            }
+        }
+    }
+
+    let mut l = start;
+    while l > 0 && bytes[l - 1].is_ascii_whitespace() {
+        l -= 1;
+    }
+    if l > 0 && bytes[l - 1] == b'+' && !(l >= 2 && matches!(bytes[l - 2], b'+' | b'=')) {
+        l -= 1;
+        while l > 0 && bytes[l - 1].is_ascii_whitespace() {
+            l -= 1;
+        }
+        if l > 0 {
+            let last = bytes[l - 1];
+            if !matches!(last, b'"' | b'\'' | b'`' | b'(' | b',' | b'=' | b';')
+                && !last.is_ascii_digit()
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn mask_uri_credentials(uri: &str) -> String {
@@ -652,5 +960,134 @@ GRANT ALL PRIVILEGES
             .iter()
             // wolfgate:ignore DB-003
             .any(|f| f.location.line == Some(6) && f.evidence.contains("GRANT ALL PRIVILEGES ON")));
+    }
+
+    #[test]
+    fn db_004_v2_flags_string_built_sqli_across_languages() {
+        let scanner = DbScanner::new();
+        let cases: &[(&str, &str)] = &[
+            (
+                "src/a.js",
+                "const q = \"SELECT * FROM users WHERE id = \" + userId;\n", // wolfgate:ignore DB-004
+            ),
+            (
+                "src/a.ts",
+                "const q = 'SELECT ' + cols + ' FROM users';\n", // wolfgate:ignore DB-004
+            ),
+            (
+                "src/A.java",
+                "String q = \"DELETE FROM users WHERE id = \" + req.getParameter(\"id\");\n", // wolfgate:ignore DB-004
+            ),
+            (
+                "src/A.cs",
+                "var q = \"UPDATE users SET name = '\" + name + \"' WHERE id = 1\";\n", // wolfgate:ignore DB-004
+            ),
+            (
+                "src/a.py",
+                "cursor.execute(\"SELECT * FROM users WHERE id = %s\" % user_id)\n", // wolfgate:ignore DB-004
+            ),
+            (
+                "src/b.py",
+                "q = \"INSERT INTO users (name) VALUES ('{}')\".format(name)\n", // wolfgate:ignore DB-004
+            ),
+            (
+                "src/a.go",
+                "q := fmt.Sprintf(\"SELECT * FROM users WHERE id = %s\", userID)\n", // wolfgate:ignore DB-004
+            ),
+            (
+                "src/a.php",
+                "$q = \"SELECT * FROM users WHERE id = $id\";\n", // wolfgate:ignore DB-004
+            ),
+            (
+                "src/a.rb",
+                "q = \"DELETE FROM sessions WHERE token = '#{tok}'\"\n", // wolfgate:ignore DB-004
+            ),
+        ];
+
+        for (file, code) in cases {
+            let findings = scanner.scan_file(Path::new(file), code);
+            assert!(
+                findings.iter().any(|f| f.id == "DB-004"),
+                "expected DB-004 for {file}: {code}"
+            );
+        }
+
+        // Verify secret-like values in DB-004 evidence are masked.
+        // wolfgate:ignore DB-004
+        let secret_sql = "const q = \"SELECT * FROM users WHERE password = '\" + pass + \"'\";\n";
+        let secret_findings = scanner.scan_file(Path::new("src/auth.ts"), secret_sql);
+        assert_eq!(secret_findings.len(), 1);
+        assert!(
+            secret_findings[0].evidence.contains("password =****")
+                || secret_findings[0].evidence.contains("password=****")
+        );
+        assert!(!secret_findings[0].evidence.contains("pass +"));
+    }
+
+    #[test]
+    fn db_004_v2_ignores_parameterized_queries_static_concat_and_prose() {
+        let scanner = DbScanner::new();
+        let cases: &[(&str, &str)] = &[
+            (
+                "src/a.ts",
+                concat!(
+                    "const a = \"SELECT * FROM users \" + \"WHERE id = $1\";\n",
+                    "const b = \"SELECT * FROM users WHERE id = ?\";\n",
+                    "const c = \"Please select \" + plan;\n",
+                    "db.query(\"SELECT * FROM users WHERE name LIKE $1\", [\"%\" + term + \"%\"]);\n",
+                    "// const d = \"SELECT * FROM users WHERE id = \" + userId;\n",
+                ),
+            ),
+            (
+                "src/A.java",
+                "String q = \"SELECT * FROM users WHERE id = ?\";\n",
+            ),
+            (
+                "src/a.py",
+                concat!(
+                    "cursor.execute(\"SELECT * FROM users WHERE id = %s\", (user_id,))\n",
+                    "cursor.execute(\"SELECT * FROM users WHERE id = :id\", {\"id\": uid})\n",
+                    "msg = \"Please select %s\" % plan\n",
+                    "msg2 = \"Update {} now\".format(name)\n",
+                ),
+            ),
+            (
+                "src/a.go",
+                concat!(
+                    "db.Query(\"SELECT * FROM users WHERE id = $1\", userID)\n",
+                    "msg := fmt.Sprintf(\"Please select %s\", plan)\n",
+                    "staticQ := fmt.Sprintf(\"SELECT * FROM users WHERE pct = 100%%\")\n",
+                ),
+            ),
+            (
+                "src/a.php",
+                concat!(
+                    "$a = 'SELECT * FROM users WHERE id = $id';\n",
+                    "$b = \"SELECT * FROM users WHERE id = $1\";\n",
+                    "$c = \"SELECT * FROM users WHERE id = :id\";\n",
+                    "$d = \"Please select $plan\";\n",
+                ),
+            ),
+            (
+                "src/a.rb",
+                concat!(
+                    "a = 'SELECT * FROM users WHERE id = #{user_id}'\n",
+                    "b = \"SELECT * FROM users WHERE id = $1\"\n",
+                    "c = \"Please select #{plan}\"\n",
+                ),
+            ),
+        ];
+
+        for (file, code) in cases {
+            let findings: Vec<_> = scanner
+                .scan_file(Path::new(file), code)
+                .into_iter()
+                .filter(|f| f.id == "DB-004")
+                .collect();
+            assert!(
+                findings.is_empty(),
+                "unexpected DB-004 for {file}: {findings:?}"
+            );
+        }
     }
 }

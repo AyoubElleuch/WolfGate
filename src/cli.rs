@@ -18,6 +18,7 @@ use crate::scanners::deps::{DepScanner, DependencyCoverage};
 use crate::scanners::docker::DockerScanner;
 use crate::scanners::iac::IacScanner;
 use crate::scanners::manifest::ManifestScanner;
+use crate::scanners::project::ProjectContext;
 use crate::scanners::secrets::SecretScanner;
 use crate::scanners::{
     collect_git_diff_files, collect_git_staged_blobs, filter_findings, run_scanners_on_files,
@@ -48,6 +49,12 @@ const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
     ("GHA-004", "high", "Missing or write-all workflow perms"),
     ("GHA-005", "medium", "Unverified curl/wget piped to shell"),
     ("GHA-006", "high", "Secret interpolated inline in run:"),
+    (
+        "GHA-007",
+        "high",
+        "Unpinned reusable GitHub Actions workflow",
+    ),
+    ("GHA-008", "critical", "workflow_run attack path"),
     ("GLCI-001", "medium", "Unpinned GitLab CI container image"),
     (
         "GLCI-002",
@@ -61,12 +68,26 @@ const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
         "Untrusted GitLab MR/commit variable in shell",
     ),
     ("SEC-001", "critical", "Known API key/token prefix"),
-    ("SEC-002", "high", "High-entropy secret assignment"),
+    (
+        "SEC-002",
+        "high",
+        "High-entropy secret assignment (quoted or config/Dockerfile unquoted)",
+    ),
     ("SEC-003", "high", "Committed private key header"),
     ("DOC-001", "high", "Dockerfile runs container as root"),
     ("DOC-002", "medium", "Unpinned Dockerfile base image"),
     ("DOC-003", "high", "Committed .env file with values"),
     ("DOC-004", "medium", "Dockerfile ADD fetches remote URL"),
+    (
+        "DOC-005",
+        "medium",
+        "Dockerfile RUN pipes remote script to shell",
+    ),
+    (
+        "DOC-006",
+        "high",
+        "Dockerfile COPY . exposes .env or .git in build context",
+    ),
     ("API-001", "high", "Insecure HTTP or disabled TLS check"),
     ("API-002", "medium", "Permissive wildcard CORS"),
     ("API-003", "medium", "Disabled rate limit or timeout"),
@@ -85,7 +106,11 @@ const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
         "high",
         "Broad DB grant, missing/disabled RLS, or admin role",
     ),
-    ("DB-004", "critical", "String-interpolated SQL query"),
+    (
+        "DB-004",
+        "critical",
+        "String-built or interpolated SQL query",
+    ),
     ("DB-005", "medium", "Disabled DB timeout or pool cap"),
     (
         "CODE-001",
@@ -103,6 +128,13 @@ const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
         "Unescaped HTML/XSS sink (input-flow triaged)",
     ),
     ("CODE-004", "medium", "Broken or deprecated cipher"),
+    (
+        "CODE-005",
+        "high",
+        "Server-side request forgery (SSRF) sink (tainted input)",
+    ),
+    ("CODE-006", "high", "Path traversal sink (tainted input)"),
+    ("CODE-007", "medium", "Open redirect sink (tainted input)"),
     ("IAC-001", "high", "Risky Docker Compose runtime setting"),
     (
         "IAC-002",
@@ -118,6 +150,16 @@ const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
         "IAC-004",
         "high",
         "Open 0.0.0.0/0 Terraform ingress on sensitive port",
+    ),
+    (
+        "IAC-005",
+        "high",
+        "Risky Docker Compose capabilities, security_opt, or host namespace",
+    ),
+    (
+        "IAC-006",
+        "high",
+        "Risky Kubernetes privilege escalation, capabilities, or hostIPC",
     ),
     (
         "PKG-001",
@@ -449,12 +491,13 @@ fn build_scanners(
     cache_dir: &Path,
     rules_dir: Option<&Path>,
     coverage: Arc<DependencyCoverage>,
+    project: Option<Arc<ProjectContext>>,
 ) -> Vec<Box<dyn Scanner>> {
     let mut scanners: Vec<Box<dyn Scanner>> = vec![
         Box::new(SecretScanner::new()),
-        Box::new(DockerScanner::new()),
+        Box::new(DockerScanner::new().with_project_context(project.clone())),
         Box::new(IacScanner::new()),
-        Box::new(ApiScanner::new()),
+        Box::new(ApiScanner::new().with_project_context(project)),
         Box::new(DbScanner::new()),
         Box::new(CodeScanner::new()),
         Box::new(CicdScanner::new()),
@@ -563,8 +606,14 @@ fn run_scan(args: ScanArgs) -> u8 {
             return EXIT_ERROR;
         }
     }
+    let project = match &scan_input {
+        ScanInput::StagedBlobs(_) => ProjectContext::for_git_index(&args.path).map(Arc::new),
+        ScanInput::Full | ScanInput::DiffFiles(_) => {
+            ProjectContext::for_working_tree(&args.path).map(Arc::new)
+        }
+    };
     let coverage = Arc::new(DependencyCoverage::default());
-    let scanners = build_scanners(&cache_dir, rules_dir, coverage.clone());
+    let scanners = build_scanners(&cache_dir, rules_dir, coverage.clone(), project);
     let mut findings = match scan_input {
         ScanInput::Full => run_scanners_with_excludes(&args.path, &scanners, &excludes),
         ScanInput::DiffFiles(files) => run_scanners_on_files(&args.path, &files, &scanners),
@@ -707,10 +756,12 @@ fn run_baseline_save(path: &Path, output: &Path, exclude: &[String]) -> u8 {
     let cache_dir = resolve_osv_cache_dir(&config);
     let mut excludes = config.exclude.clone();
     excludes.extend_from_slice(exclude);
+    let project = ProjectContext::for_working_tree(path).map(Arc::new);
     let scanners = build_scanners(
         &cache_dir,
         config.rules_dir.as_deref(),
         Arc::new(DependencyCoverage::default()),
+        project,
     );
     let findings = run_scanners_with_excludes(path, &scanners, &excludes);
     let findings = filter_findings(findings, &config.ignore_rules, &[]);

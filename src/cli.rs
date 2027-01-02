@@ -68,7 +68,11 @@ const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
         "Untrusted GitLab MR/commit variable in shell",
     ),
     ("SEC-001", "critical", "Known API key/token prefix"),
-    ("SEC-002", "high", "High-entropy secret assignment"),
+    (
+        "SEC-002",
+        "high",
+        "High-entropy secret assignment (quoted or config/Dockerfile unquoted)",
+    ),
     ("SEC-003", "high", "Committed private key header"),
     ("DOC-001", "high", "Dockerfile runs container as root"),
     ("DOC-002", "medium", "Unpinned Dockerfile base image"),

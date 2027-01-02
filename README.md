@@ -95,7 +95,7 @@ Run a local security audit of this repository using WolfGate and verify every fi
 
 | Category | Rule IDs | Highlights |
 | :--- | :--- | :--- |
-| **Secrets & History** | `SEC-001`..`003` | Cloud, AI, Git, and registry key prefixes, high-entropy assignments, PEM private keys, and offline Git commit history (`wolfgate history`) |
+| **Secrets & History** | `SEC-001`..`003` | Cloud, AI, Git, and registry key prefixes, high-entropy quoted & config/Dockerfile unquoted assignments, PEM private keys, and offline Git commit history (`wolfgate history`) |
 | **CI/CD Pipelines** | `GHA-001`..`008`, `GLCI-001`..`004` | `pull_request_target` and `workflow_run` attack-path graphs (`petgraph`), untrusted `${{ github.event.* }}` shell & `github-script` taint, unpinned actions/`docker://` images/reusable workflows, composite `action.yml` checks, broad `permissions:`, `curl \| bash`, inline secret echoes, and GitLab CI checks |
 | **API & Auth** | `API-001`..`003`, `AUTH-001`..`004` | Plain `http://` endpoints, disabled TLS checks, wildcard CORS, weak JWTs, insecure cookie flags, tokens in URLs/logs, and unguarded Express, FastAPI, Flask, Next.js App Router, Rails, Go (`gin`/`echo`/`chi`), and Laravel routes |
 | **Database & SQL** | `DB-001`..`005` | Missing DB TLS (`sslmode=require`), publicly bound DB ports, admin roles, missing RLS / `GRANT ALL`, string-built or interpolated SQL (`+`, `%`, `.format()`, `fmt.Sprintf`, `$var`, `#{...}`, template literals, f-strings, `format!`), and disabled timeouts/pool caps |

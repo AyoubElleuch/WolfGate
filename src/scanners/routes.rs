@@ -91,7 +91,7 @@ impl RouteGuardScanner {
     pub fn new() -> Self {
         Self {
             express_route_regex: Regex::new(
-                r#"(?i)\b(?:app|router|server|api)\.(get|post|put|patch|delete)\s*\(\s*["'`]([^"'`]+)["'`]"#,
+                r#"(?i)\b(app|router|server|api|[a-z_$][a-z0-9_$]*router)\.(get|post|put|patch|delete)\s*\(\s*["'`]([^"'`]+)["'`]"#,
             )
             .expect("express route regex must be valid"),
             py_route_regex: Regex::new(
@@ -193,19 +193,32 @@ impl RouteGuardScanner {
         is_py: bool,
         findings: &mut Vec<Finding>,
     ) {
-        if lines
-            .iter()
-            .filter(|l| !is_comment_line(l, is_py))
-            .any(|l| self.file_guard_regex.is_match(l))
+        if is_py
+            && lines
+                .iter()
+                .filter(|l| !is_comment_line(l, true))
+                .any(|l| self.file_guard_regex.is_match(l))
         {
             return;
         }
+
+        let stripped_js_lines: Vec<String>;
+        let local_express_uses = if is_py {
+            Vec::new()
+        } else {
+            let joined = lines.join("\n");
+            let stripped = strip_js_comments(&joined, false);
+            stripped_js_lines = stripped.lines().map(str::to_string).collect();
+            let refs: Vec<&str> = stripped_js_lines.iter().map(String::as_str).collect();
+            parse_express_uses(&refs)
+        };
+        let mut cross_file_mount_guarded: Option<bool> = None;
 
         for (idx, line) in lines.iter().enumerate() {
             if is_comment_line(line, is_py) {
                 continue;
             }
-            let (methods, route_path, match_start, decorator_end) = if is_py {
+            let (receiver, methods, route_path, match_start, decorator_end) = if is_py {
                 if let Some(caps) = self.py_route_regex.captures(line) {
                     let Some(full) = caps.get(0) else {
                         continue;
@@ -216,11 +229,11 @@ impl RouteGuardScanner {
                         .unwrap_or("")
                         .to_ascii_uppercase();
                     let path = caps.get(2).map(|m| m.as_str()).unwrap_or("").to_string();
-                    (vec![method], path, full.start(), idx)
+                    (String::new(), vec![method], path, full.start(), idx)
                 } else if let Some((path, methods, start_col, end_idx)) =
                     self.parse_flask_route_decorator(lines, idx)
                 {
-                    (methods, path, start_col, end_idx)
+                    (String::new(), methods, path, start_col, end_idx)
                 } else {
                     continue;
                 }
@@ -228,13 +241,14 @@ impl RouteGuardScanner {
                 let Some(full) = caps.get(0) else {
                     continue;
                 };
+                let recv = caps.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
                 let method = caps
-                    .get(1)
+                    .get(2)
                     .map(|m| m.as_str())
                     .unwrap_or("")
                     .to_ascii_uppercase();
-                let path = caps.get(2).map(|m| m.as_str()).unwrap_or("").to_string();
-                (vec![method], path, full.start(), idx)
+                let path = caps.get(3).map(|m| m.as_str()).unwrap_or("").to_string();
+                (recv, vec![method], path, full.start(), idx)
             } else {
                 continue;
             };
@@ -242,6 +256,12 @@ impl RouteGuardScanner {
             if !methods
                 .iter()
                 .any(|method| route_needs_auth(method, &route_path))
+            {
+                continue;
+            }
+
+            if !is_py
+                && express_route_guarded_locally(&local_express_uses, &receiver, &route_path, idx)
             {
                 continue;
             }
@@ -275,6 +295,7 @@ impl RouteGuardScanner {
                             || self.flask_route_start_regex.is_match(next_line)
                     } else {
                         self.express_route_regex.is_match(next_line)
+                            || is_express_use_line(next_line)
                     };
                     if next_is_route {
                         break;
@@ -305,6 +326,17 @@ impl RouteGuardScanner {
 
             if self.auth_guard_regex.is_match(&window) {
                 continue;
+            }
+
+            if !is_py {
+                let mounted_guarded = *cross_file_mount_guarded.get_or_insert_with(|| {
+                    self.project
+                        .as_deref()
+                        .is_some_and(|p| express_router_guarded_by_mounts(p, file_str))
+                });
+                if mounted_guarded {
+                    continue;
+                }
             }
 
             let method_label = methods.join(", ");
@@ -724,6 +756,301 @@ fn nextjs_route_path(file_str: &str) -> Option<String> {
     } else {
         Some(format!("/{}", route_segments.join("/")))
     }
+}
+
+struct ExpressUseCall {
+    line_idx: usize,
+    receiver: String,
+    prefix: Option<String>,
+    args: Vec<String>,
+    has_auth: bool,
+}
+
+fn parse_express_uses(lines: &[&str]) -> Vec<ExpressUseCall> {
+    static USE_RE: OnceLock<Regex> = OnceLock::new();
+    let use_re = USE_RE.get_or_init(|| {
+        Regex::new(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\.use\s*\(").expect("express use regex valid")
+    });
+
+    let mut uses = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if is_comment_line(line, false) {
+            continue;
+        }
+        for caps in use_re.captures_iter(line) {
+            let Some(full) = caps.get(0) else {
+                continue;
+            };
+            let receiver = caps.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
+            let Some((raw_args, _)) = collect_balanced_parens(lines, idx, full.end(), 6) else {
+                continue;
+            };
+            let args = split_top_level_args(&raw_args);
+            if args.is_empty() {
+                continue;
+            }
+            let (prefix, mw_args) = match extract_js_string_literal(&args[0]) {
+                Some(p) if p.starts_with('/') => (Some(p), &args[1..]),
+                _ => (None, &args[..]),
+            };
+            let has_auth = mw_args.iter().any(|a| is_express_auth_middleware(a));
+            uses.push(ExpressUseCall {
+                line_idx: idx,
+                receiver,
+                prefix,
+                args: mw_args.to_vec(),
+                has_auth,
+            });
+        }
+    }
+    uses
+}
+
+fn split_top_level_args(raw: &str) -> Vec<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' && q != b'`' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' | b'`' => quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                let part = raw[start..i].trim();
+                if !part.is_empty() {
+                    out.push(part.to_string());
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = raw[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+fn is_express_use_line(line: &str) -> bool {
+    static USE_LINE_RE: OnceLock<Regex> = OnceLock::new();
+    let re = USE_LINE_RE.get_or_init(|| {
+        Regex::new(r"\b[A-Za-z_$][A-Za-z0-9_$]*\.use\s*\(").expect("express use line regex valid")
+    });
+    !is_comment_line(line, false) && re.is_match(line)
+}
+
+fn is_express_auth_middleware(arg: &str) -> bool {
+    static AUTH_MW_RE: OnceLock<Regex> = OnceLock::new();
+    static ROUTER_IDENT_RE: OnceLock<Regex> = OnceLock::new();
+
+    // Inspect only the middleware callee/identifier before any `(` argument list so
+    // non-auth calls like `cors({ allowedHeaders: ['Authorization'] })` never match.
+    let callee = arg.split('(').next().unwrap_or("").trim();
+    if callee.is_empty() {
+        return false;
+    }
+    let lower = callee.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "session" | "cookiesession" | "expresssession" | "passport.initialize" | "passport.session"
+    ) {
+        return false;
+    }
+    let router_re = ROUTER_IDENT_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|\.)[a-z0-9_$]*(?:router|routes)$").expect("router ident regex valid")
+    });
+    if router_re.is_match(callee) {
+        return false;
+    }
+    let re = AUTH_MW_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\bpassport\.authenticate\b|\b(?:require_?(?:auth|access|session|admin|user|role|login|permission|jwt|token)|ensure_?(?:auth|authenticated|user|admin|login)|check_?(?:auth|role|permission|session|jwt|token)|verify_?(?:auth|jwt|token|session)|validate_?(?:auth|jwt|token|session)|auth_?middleware|auth_?guard|auth_?required|jwt_?(?:auth|guard|middleware|verify|required)|with_?auth|is_?authenticated|authenticate(?:d)?|protect|guard|rbac|acl)[a-z0-9_]*\b)",
+        )
+        .expect("express auth middleware regex valid")
+    });
+    re.is_match(callee)
+}
+
+fn path_matches_segment_prefix(route_path: &str, prefix: &str) -> bool {
+    let norm_route = route_path.trim_end_matches('/');
+    let norm_route = if norm_route.is_empty() {
+        "/"
+    } else {
+        norm_route
+    };
+    let norm_prefix = prefix.trim_end_matches('/');
+    if norm_prefix.is_empty() {
+        return true;
+    }
+    norm_route == norm_prefix
+        || norm_route
+            .strip_prefix(norm_prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn express_route_guarded_locally(
+    uses: &[ExpressUseCall],
+    receiver: &str,
+    route_path: &str,
+    route_line: usize,
+) -> bool {
+    uses.iter().any(|u| {
+        u.line_idx < route_line
+            && u.receiver == receiver
+            && u.has_auth
+            && match &u.prefix {
+                None => true,
+                Some(p) => path_matches_segment_prefix(route_path, p),
+            }
+    })
+}
+
+fn express_router_guarded_by_mounts(project: &ProjectContext, target_file: &str) -> bool {
+    let norm_target = target_file.replace('\\', "/");
+    let norm_target = norm_target.trim_start_matches("./");
+    let mut guarded_mounts = 0usize;
+    let mut unguarded_mounts = 0usize;
+
+    for rel in project.list_files() {
+        if rel == norm_target {
+            continue;
+        }
+        let is_js = matches!(
+            Path::new(rel).extension().and_then(|e| e.to_str()),
+            Some("js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs")
+        );
+        if !is_js {
+            continue;
+        }
+        let Some(content) = project.read(rel) else {
+            continue;
+        };
+        let imported_names = find_js_imports_of_target(rel, &content, norm_target);
+        if imported_names.is_empty() {
+            continue;
+        }
+
+        let stripped = strip_js_comments(&content, false);
+        let lines: Vec<&str> = stripped.lines().collect();
+        let uses = parse_express_uses(&lines);
+
+        for u in &uses {
+            for (arg_idx, arg) in u.args.iter().enumerate() {
+                if !imported_names.iter().any(|name| name == arg.trim()) {
+                    continue;
+                }
+                let inline_guarded = u.args[..arg_idx]
+                    .iter()
+                    .any(|mw| is_express_auth_middleware(mw));
+                let mount_path = u.prefix.as_deref().unwrap_or("/");
+                let prior_guarded =
+                    express_route_guarded_locally(&uses, &u.receiver, mount_path, u.line_idx);
+                if inline_guarded || prior_guarded {
+                    guarded_mounts += 1;
+                } else {
+                    unguarded_mounts += 1;
+                }
+            }
+        }
+    }
+
+    guarded_mounts > 0 && unguarded_mounts == 0
+}
+
+fn find_js_imports_of_target(importer_rel: &str, content: &str, target_rel: &str) -> Vec<String> {
+    static IMPORT_RE: OnceLock<Regex> = OnceLock::new();
+    static REQUIRE_RE: OnceLock<Regex> = OnceLock::new();
+    let import_re = IMPORT_RE.get_or_init(|| {
+        Regex::new(
+            r#"\bimport\s+(?:([A-Za-z_$][A-Za-z0-9_$]*)|\{\s*([^}]+)\s*\})\s+from\s+["'](\.[^"']+)["']"#,
+        )
+        .expect("js import regex valid")
+    });
+    let require_re = REQUIRE_RE.get_or_init(|| {
+        Regex::new(
+            r#"\b(?:const|let|var)\s+(?:([A-Za-z_$][A-Za-z0-9_$]*)|\{\s*([^}]+)\s*\})\s*=\s*require\s*\(\s*["'](\.[^"']+)["']\s*\)"#,
+        )
+        .expect("js require regex valid")
+    });
+
+    let stripped = strip_js_comments(content, false);
+    let mut names = Vec::new();
+    for re in [import_re, require_re] {
+        for caps in re.captures_iter(&stripped) {
+            let Some(spec) = caps.get(3).map(|m| m.as_str()) else {
+                continue;
+            };
+            if !js_import_resolves_to(importer_rel, spec, target_rel) {
+                continue;
+            }
+            if let Some(def) = caps.get(1) {
+                names.push(def.as_str().to_string());
+            }
+            if let Some(named) = caps.get(2) {
+                for item in named.as_str().split(',') {
+                    let local = item
+                        .split_once(" as ")
+                        .map(|(_, alias)| alias)
+                        .or_else(|| item.split_once(':').map(|(_, alias)| alias))
+                        .unwrap_or(item)
+                        .trim();
+                    if !local.is_empty() {
+                        names.push(local.to_string());
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+fn js_import_resolves_to(importer_rel: &str, spec: &str, target_rel: &str) -> bool {
+    let mut parts: Vec<&str> = importer_rel
+        .rsplit_once('/')
+        .map(|(dir, _)| dir.split('/').filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    for seg in spec.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return false;
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let resolved = parts.join("/");
+    if resolved == target_rel {
+        return true;
+    }
+    for ext in ["ts", "tsx", "js", "jsx", "mjs", "cjs"] {
+        if format!("{resolved}.{ext}") == target_rel
+            || format!("{resolved}/index.{ext}") == target_rel
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn find_nextjs_middleware(project: &ProjectContext, file_str: &str) -> Option<String> {
@@ -1248,6 +1575,102 @@ Route::middleware(['auth:sanctum'])->group(function () {
             &mut noauth_findings,
         );
         assert_eq!(noauth_findings.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn express_scope_aware_guards_and_cross_file_router_mounts() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "wolfgate_express_scope_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(dir.join("routes")).expect("create routes dir");
+
+        // 1. Local scoping: prefix segment boundary, receiver separation, non-auth/commented
+        //    middleware, and multi-line route before `.use(requireAuth)`.
+        let local_src = "\
+app.use(cors({ allowedHeaders: ['Authorization'] }));
+app.use(session({ secret: 'x' }));
+app.use(authRouter);
+app.use(/* requireAuth */ logger);
+app.post('/early', (req, res) => {
+  res.json({ ok: true });
+});
+app.use('/admin', requireAuth);
+router.use(requireAuth);
+app.delete('/admin/users', delAdmin);
+app.delete('/administrator', delSibling);
+app.post('/orders', createOrder);
+router.delete('/items/:id', delItem);
+server.use(requireAuth);
+server.post('/billing', bill);
+";
+        let local_scanner = RouteGuardScanner::new();
+        let mut local_findings = Vec::new();
+        local_scanner.scan_file(
+            Path::new("app.ts"),
+            "app.ts",
+            local_src,
+            &mut local_findings,
+        );
+        let local_lines: Vec<Option<usize>> =
+            local_findings.iter().map(|f| f.location.line).collect();
+        // Line 5 (/early before .use), Line 11 (/administrator), Line 12 (/orders) flagged.
+        assert_eq!(local_lines, vec![Some(5), Some(11), Some(12)]);
+
+        // 2. Cross-file single-hop ES import + CommonJS require mounts.
+        let guarded_router = "const usersRouter = express.Router();\nusersRouter.delete('/:id', delUser);\nexport default usersRouter;\n";
+        let conflict_router = "const router = express.Router();\nrouter.post('/items', addItem);\nmodule.exports = router;\n";
+        let unmounted_router = "const router = express.Router();\nrouter.delete('/orphan', delOrphan);\nexport default router;\n";
+        let app_entry = "\
+import usersRouter from './routes/users';
+const itemsRouter = require('./routes/items');
+app.use('/api', requireAuth, usersRouter);
+app.use('/api/items', requireAuth, itemsRouter);
+app.use('/public-items', cors(), itemsRouter);
+";
+        fs::write(dir.join("routes/users.ts"), guarded_router).expect("write users");
+        fs::write(dir.join("routes/items.js"), conflict_router).expect("write items");
+        fs::write(dir.join("routes/orphan.ts"), unmounted_router).expect("write orphan");
+        fs::write(dir.join("app.ts"), app_entry).expect("write app");
+
+        let scanner = RouteGuardScanner::new()
+            .with_project_context(ProjectContext::for_working_tree(&dir).map(Arc::new));
+
+        let mut users_findings = Vec::new();
+        scanner.scan_file(
+            Path::new("routes/users.ts"),
+            "routes/users.ts",
+            guarded_router,
+            &mut users_findings,
+        );
+        assert!(users_findings.is_empty());
+
+        let mut items_findings = Vec::new();
+        scanner.scan_file(
+            Path::new("routes/items.js"),
+            "routes/items.js",
+            conflict_router,
+            &mut items_findings,
+        );
+        assert_eq!(items_findings.len(), 1);
+
+        let mut orphan_findings = Vec::new();
+        scanner.scan_file(
+            Path::new("routes/orphan.ts"),
+            "routes/orphan.ts",
+            unmounted_router,
+            &mut orphan_findings,
+        );
+        assert_eq!(orphan_findings.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -68,6 +68,16 @@ const BUILTIN_RULES_SUMMARY: &[(&str, &str, &str)] = &[
     ("DOC-002", "medium", "Unpinned Dockerfile base image"),
     ("DOC-003", "high", "Committed .env file with values"),
     ("DOC-004", "medium", "Dockerfile ADD fetches remote URL"),
+    (
+        "DOC-005",
+        "medium",
+        "Dockerfile RUN pipes remote script to shell",
+    ),
+    (
+        "DOC-006",
+        "high",
+        "Dockerfile COPY . exposes .env or .git in build context",
+    ),
     ("API-001", "high", "Insecure HTTP or disabled TLS check"),
     ("API-002", "medium", "Permissive wildcard CORS"),
     ("API-003", "medium", "Disabled rate limit or timeout"),
